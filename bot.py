@@ -52,15 +52,16 @@ MAX_HEAVY_CONCURRENCY = max(1, int(os.getenv("MAX_HEAVY_CONCURRENCY", "2")))
 JOB_TTL_SECONDS = int(os.getenv("JOB_TTL_HOURS", "6")) * 3600
 CACHE_TTL_SECONDS = int(os.getenv("CACHE_TTL_HOURS", "12")) * 3600
 MIN_FREE_TMP_MB = max(128, int(os.getenv("MIN_FREE_TMP_MB", "512")))
-DB_PATH = Path(os.getenv("DB_PATH", "/tmp/nomark_bot.db"))
-CACHE_DIR = Path(os.getenv("CACHE_DIR", "/tmp/nomark_cache"))
+BASE_DIR = Path(os.getenv("WORK_BASE_DIR", "./data")).resolve()
+DB_PATH = Path(os.getenv("DB_PATH", str(BASE_DIR / "nomark_bot.db")))
+CACHE_DIR = Path(os.getenv("CACHE_DIR", "./cache")).resolve()
 
 DEFAULT_ADMIN_ID = 6040416043
 _admin_raw = os.getenv("ADMIN_ID", "").strip()
 ADMIN_ID: int = int(_admin_raw) if _admin_raw.isdigit() else DEFAULT_ADMIN_ID
 
-ADMIN_CONTACT = os.getenv("ADMIN_CONTACT", "@sammmmooooo").strip()
-SUPPORT_LINE = f"По всем вопросам пишите мне: {html.escape(ADMIN_CONTACT)}"
+ADMIN_CONTACT = os.getenv("ADMIN_CONTACT", "поддержка").strip()
+SUPPORT_LINE = f"По всем вопросам: {html.escape(ADMIN_CONTACT)}"
 
 HEAVY_SEMAPHORE = asyncio.Semaphore(MAX_HEAVY_CONCURRENCY)
 
@@ -106,6 +107,33 @@ ACTIVE_PROCS: dict[str, set[asyncio.subprocess.Process]] = {}
 CANCELLED_TASKS: set[str] = set()
 USER_QUEUES: dict[int, asyncio.Queue[tuple[Message, str, bool, tuple[float, float] | None, bool]]] = {}
 USER_WORKERS: dict[int, asyncio.Task] = {}
+
+SEEN_MESSAGES: dict[tuple[int, int], float] = {}
+SEEN_CALLBACKS: dict[tuple[int, str], float] = {}
+
+
+def is_duplicate_message(chat_id: int, message_id: int, ttl: float = 30.0) -> bool:
+    now = time.monotonic()
+    for k, ts in list(SEEN_MESSAGES.items()):
+        if now - ts > ttl:
+            SEEN_MESSAGES.pop(k, None)
+    key = (chat_id, message_id)
+    if key in SEEN_MESSAGES:
+        return True
+    SEEN_MESSAGES[key] = now
+    return False
+
+
+def is_duplicate_callback(user_id: int, data: str, ttl: float = 2.5) -> bool:
+    now = time.monotonic()
+    for k, ts in list(SEEN_CALLBACKS.items()):
+        if now - ts > ttl:
+            SEEN_CALLBACKS.pop(k, None)
+    key = (user_id, data)
+    if key in SEEN_CALLBACKS:
+        return True
+    SEEN_CALLBACKS[key] = now
+    return False
 
 
 @dataclass
@@ -711,7 +739,7 @@ def get_max_file_bytes() -> int:
 def create_bot() -> Bot:
     token = os.getenv("BOT_TOKEN", "").strip()
     if not token:
-        raise RuntimeError("Не задан BOT_TOKEN в переменных окружения Railway.")
+        raise RuntimeError("Не задан BOT_TOKEN в переменных окружения.")
     defaults = DefaultBotProperties(parse_mode=ParseMode.HTML)
     api_url = os.getenv("BOT_API_SERVER_URL", "").strip()
     if api_url:
@@ -985,16 +1013,17 @@ async def detect_capabilities() -> None:
 
 
 async def ensure_tmp_space() -> None:
-    free_mb = shutil.disk_usage("/tmp").free / 1048576
+    check_dir = CACHE_DIR if CACHE_DIR.exists() else Path(".")
+    free_mb = shutil.disk_usage(check_dir).free / 1048576
     if free_mb >= MIN_FREE_TMP_MB:
         return
-    logger.warning("Low /tmp space (%.1f MB), cleaning expired jobs and cache", free_mb)
+    logger.warning("Low disk space (%.1f MB), cleaning expired jobs and cache", free_mb)
     expired = await STORAGE.pop_expired_jobs(time.time() - 600)
     for job in expired:
         shutil.rmtree(job.work_dir, ignore_errors=True)
         JOB_LOCKS.pop(job.job_id, None)
     await STORAGE.cleanup_cache(max_mb=512)
-    if shutil.disk_usage("/tmp").free / 1048576 < MIN_FREE_TMP_MB:
+    if shutil.disk_usage(check_dir).free / 1048576 < MIN_FREE_TMP_MB:
         await STORAGE.evict_oldest_cache_entries(count=15)
 
 
@@ -1223,7 +1252,7 @@ async def run_ffmpeg_safe(
     cmd = [
         "ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-progress", "pipe:1", "-nostats",
         "-i", str(src), "-vf", vf, "-pix_fmt", "yuv420p", "-c:v", "libx264", "-preset", preset,
-        *rate_args, "-threads", "2", *audio_args, "-movflags", "+faststart", str(dst),
+        *rate_args, "-threads", "4", *audio_args, "-movflags", "+faststart", str(dst),
     ]
     code, err = await run_ffmpeg_with_progress(cmd, progress, attempt=1)
     if code == 0:
@@ -1231,7 +1260,7 @@ async def run_ffmpeg_safe(
     fb_cmd = [
         "ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-progress", "pipe:1", "-nostats",
         "-i", str(src), "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2", "-pix_fmt", "yuv420p",
-        "-c:v", "libx264", "-preset", preset, *rate_args, "-threads", "2", "-an",
+        "-c:v", "libx264", "-preset", preset, *rate_args, "-threads", "4", "-an",
         "-movflags", "+faststart", str(dst),
     ]
     code2, err2 = await run_ffmpeg_with_progress(fb_cmd, progress, attempt=2)
@@ -1373,7 +1402,7 @@ async def execute_enhance_and_send(
         mb = out.stat().st_size / 1048576
         await send_media_safe(
             message, out, mode,
-            caption=f"Готово: {title} ({mb:.1f} МБ)\nПо всем вопросам пишите мне: {ADMIN_CONTACT}",
+            caption=f"Готово: {title} ({mb:.1f} МБ)\n{SUPPORT_LINE}",
             progress=prog, save_chat_id=job.save_chat_id,
         )
         await STORAGE.record_download_stats(job.user_id, f"enh_{effect}")
@@ -1451,7 +1480,7 @@ async def execute_heavy_effect(message: Message, job: JobRecord, effect: str, bo
                 await message.answer_photo(FSInputFile(out), caption="Слева оригинал, справа усиление")
             elif effect == "subtitles":
                 if not HAS_WHISPER:
-                    raise RuntimeError("Локальный whisper не установлен на сервере.")
+                    raise RuntimeError("Локальный whisper не установлен.")
                 rc, _, err = await run_cmd(
                     "whisper", str(job.source_path), "--model", "tiny",
                     "--output_format", "txt", "--output_dir", str(job.work_dir), task_id=task_id,
@@ -1613,7 +1642,7 @@ async def run_download_fmt(message: Message, job: JobRecord, fmt: str) -> None:
             mb = path.stat().st_size / 1048576
             await send_media_safe(
                 message, path, "audio",
-                caption=f"Аудио MP3 ({mb:.1f} МБ)\nПо всем вопросам пишите мне: {ADMIN_CONTACT}",
+                caption=f"Аудио MP3 ({mb:.1f} МБ)\n{SUPPORT_LINE}",
                 progress=prog, save_chat_id=job.save_chat_id,
             )
             await STORAGE.record_download_stats(job.user_id, "mp3", is_mp3=True)
@@ -1638,7 +1667,7 @@ async def queue_worker(user_id: int) -> None:
         message, url, save_flag, cut_range, auto_mp3 = await q.get()
         try:
             job_id = uuid.uuid4().hex[:10]
-            work_dir = Path(tempfile.mkdtemp(prefix=f"nomark_{job_id}_"))
+            work_dir = Path(tempfile.mkdtemp(prefix=f"nomark_{job_id}_", dir=str(BASE_DIR)))
             save_chat_id = message.chat.id if save_flag else None
             job = JobRecord(
                 job_id=job_id, user_id=user_id, url=url, work_dir=work_dir,
@@ -1673,6 +1702,8 @@ async def queue_worker(user_id: int) -> None:
 
 @router.message(CommandStart())
 async def cmd_start(message: Message) -> None:
+    if is_duplicate_message(message.chat.id, message.message_id):
+        return
     user_id = message.from_user.id if message.from_user else 0
     parts = (message.text or "").split(maxsplit=1)
     ref_id = (
@@ -1693,6 +1724,8 @@ async def cmd_start(message: Message) -> None:
 
 @router.message(Command("split"))
 async def cmd_split(message: Message) -> None:
+    if is_duplicate_message(message.chat.id, message.message_id):
+        return
     user_id = message.from_user.id if message.from_user else 0
     parts = (message.text or "").split()
     seg = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 15
@@ -1722,6 +1755,8 @@ async def cmd_split(message: Message) -> None:
 
 @router.message(Command("preset"))
 async def cmd_preset(message: Message) -> None:
+    if is_duplicate_message(message.chat.id, message.message_id):
+        return
     user_id = message.from_user.id if message.from_user else 0
     parts = (message.text or "").split()
     valid = {"vid720", "vid1080", "doc720", "doc1080", "mp3"}
@@ -1734,6 +1769,8 @@ async def cmd_preset(message: Message) -> None:
 
 @router.message(Command("quiet"))
 async def cmd_quiet(message: Message) -> None:
+    if is_duplicate_message(message.chat.id, message.message_id):
+        return
     user_id = message.from_user.id if message.from_user else 0
     state = await STORAGE.toggle_quiet(user_id)
     await message.answer("Тихий ночной режим: включён." if state else "Тихий ночной режим: выключен.")
@@ -1741,6 +1778,8 @@ async def cmd_quiet(message: Message) -> None:
 
 @router.message(Command("top"))
 async def cmd_top(message: Message) -> None:
+    if is_duplicate_message(message.chat.id, message.message_id):
+        return
     rows = await STORAGE.get_top_formats(7)
     lines = (
         "\n".join(f"{i+1}. <code>{html.escape(fmt)}</code> — {cnt}" for i, (fmt, cnt) in enumerate(rows))
@@ -1755,6 +1794,8 @@ async def cmd_top(message: Message) -> None:
 
 @router.message(Command("daily"))
 async def cmd_daily(message: Message) -> None:
+    if is_duplicate_message(message.chat.id, message.message_id):
+        return
     user_id = message.from_user.id if message.from_user else 0
     await STORAGE.ensure_user(user_id)
     _, msg = await STORAGE.claim_daily(user_id)
@@ -1763,6 +1804,8 @@ async def cmd_daily(message: Message) -> None:
 
 @router.message(Command("gift4k"))
 async def cmd_gift4k(message: Message, bot: Bot) -> None:
+    if is_duplicate_message(message.chat.id, message.message_id):
+        return
     parts = (message.text or "").split()
     if len(parts) < 2 or not parts[1].isdigit():
         await message.answer("Использование: /gift4k &lt;user_id&gt;")
@@ -1781,12 +1824,13 @@ async def cmd_gift4k(message: Message, bot: Bot) -> None:
 async def cmd_health(message: Message) -> None:
     if not is_admin_user(message.from_user.id if message.from_user else None):
         return
-    free_mb = shutil.disk_usage("/tmp").free / 1048576
+    check_dir = CACHE_DIR if CACHE_DIR.exists() else Path(".")
+    free_mb = shutil.disk_usage(check_dir).free / 1048576
     db_mb = DB_PATH.stat().st_size / 1048576 if DB_PATH.exists() else 0.0
     active_cnt = sum(1 for t in ACTIVE_TASKS.values() if not t.done)
     proc_cnt = sum(len(v) for v in ACTIVE_PROCS.values())
     await message.answer(
-        f"🩺 <b>Health</b>\nСвободно в /tmp: {free_mb:.0f} МБ · SQLite: {db_mb:.2f} МБ\n"
+        f"🩺 <b>Health</b>\nСвободно на диске: {free_mb:.0f} МБ · SQLite: {db_mb:.2f} МБ\n"
         f"Активных задач: {active_cnt} · Процессов: {proc_cnt}\n"
         f"drawtext: {HAS_DRAWTEXT} · whisper: {HAS_WHISPER}"
     )
@@ -1794,6 +1838,8 @@ async def cmd_health(message: Message) -> None:
 
 @router.message(Command("cancel"))
 async def cmd_cancel(message: Message) -> None:
+    if is_duplicate_message(message.chat.id, message.message_id):
+        return
     active = [t for (cid, _), t in ACTIVE_TASKS.items() if cid == message.chat.id and not t.done]
     if not active:
         await message.answer("Активных задач нет.")
@@ -1805,6 +1851,8 @@ async def cmd_cancel(message: Message) -> None:
 
 @router.message(Command("stats"))
 async def cmd_stats(message: Message) -> None:
+    if is_duplicate_message(message.chat.id, message.message_id):
+        return
     user_id = message.from_user.id if message.from_user else 0
     row = await STORAGE.get_user_stats(user_id)
     dl = row["downloads_count"] if row else 0
@@ -1835,6 +1883,8 @@ async def cmd_stats(message: Message) -> None:
 
 @router.message(Command("ref"))
 async def cmd_ref(message: Message, bot: Bot) -> None:
+    if is_duplicate_message(message.chat.id, message.message_id):
+        return
     user_id = message.from_user.id if message.from_user else 0
     await STORAGE.ensure_user(user_id)
     me = await bot.get_me()
@@ -1846,6 +1896,8 @@ async def cmd_ref(message: Message, bot: Bot) -> None:
 
 @router.message(Command("promo"))
 async def cmd_promo(message: Message) -> None:
+    if is_duplicate_message(message.chat.id, message.message_id):
+        return
     user_id = message.from_user.id if message.from_user else 0
     parts = (message.text or "").split(maxsplit=1)
     if len(parts) < 2:
@@ -1871,6 +1923,8 @@ async def cmd_create_promo(message: Message) -> None:
 
 @router.message(Command("cut"))
 async def cmd_cut(message: Message) -> None:
+    if is_duplicate_message(message.chat.id, message.message_id):
+        return
     user_id = message.from_user.id if message.from_user else 0
     parts = (message.text or "").split()
     if len(parts) < 3:
@@ -1901,6 +1955,8 @@ async def cmd_cut(message: Message) -> None:
 
 @router.message(Command("note"))
 async def cmd_note(message: Message) -> None:
+    if is_duplicate_message(message.chat.id, message.message_id):
+        return
     job_id = await STORAGE.get_last_job_id(message.from_user.id if message.from_user else 0)
     job = await STORAGE.get_job(job_id) if job_id else None
     if not job:
@@ -1917,6 +1973,8 @@ async def cmd_note(message: Message) -> None:
 
 @router.message(Command("gif"))
 async def cmd_gif(message: Message) -> None:
+    if is_duplicate_message(message.chat.id, message.message_id):
+        return
     job_id = await STORAGE.get_last_job_id(message.from_user.id if message.from_user else 0)
     job = await STORAGE.get_job(job_id) if job_id else None
     if not job:
@@ -1934,6 +1992,8 @@ async def cmd_gif(message: Message) -> None:
 
 @router.message(Command("frame"))
 async def cmd_frame(message: Message) -> None:
+    if is_duplicate_message(message.chat.id, message.message_id):
+        return
     user_id = message.from_user.id if message.from_user else 0
     parts = (message.text or "").split(maxsplit=1)
     sec = parse_time_to_sec(parts[1]) if len(parts) == 2 else 1.0
@@ -1969,6 +2029,8 @@ async def cmd_refund(message: Message, bot: Bot) -> None:
 
 @router.message(F.text)
 async def handle_text_or_link(message: Message) -> None:
+    if is_duplicate_message(message.chat.id, message.message_id):
+        return
     text = message.text or ""
     urls = URL_RE.findall(text)[:5]
     user_id = message.from_user.id if message.from_user else 0
@@ -2002,13 +2064,21 @@ async def handle_text_or_link(message: Message) -> None:
 
 @router.callback_query(F.data.startswith("cancel:"))
 async def on_cancel_callback(callback: CallbackQuery) -> None:
-    ok = await cancel_task_by_id(callback.data.split(":", 1)[1])
+    uid = callback.from_user.id if callback.from_user else 0
+    if is_duplicate_callback(uid, callback.data or ""):
+        await callback.answer()
+        return
+    ok = await cancel_task_by_id((callback.data or "").split(":", 1)[1])
     await callback.answer("Останавливаю..." if ok else "Уже завершено.")
 
 
 @router.callback_query(F.data.startswith("info:"))
 async def on_info_callback(callback: CallbackQuery) -> None:
-    job = await STORAGE.get_job(callback.data.split(":", 1)[1])
+    uid = callback.from_user.id if callback.from_user else 0
+    if is_duplicate_callback(uid, callback.data or ""):
+        await callback.answer()
+        return
+    job = await STORAGE.get_job((callback.data or "").split(":", 1)[1])
     if not job:
         await callback.answer("Устарело.", show_alert=True)
         return
@@ -2022,7 +2092,11 @@ async def on_info_callback(callback: CallbackQuery) -> None:
 
 @router.callback_query(F.data.startswith("dl:"))
 async def on_download_format(callback: CallbackQuery) -> None:
-    _, fmt, job_id = callback.data.split(":", 2)
+    uid = callback.from_user.id if callback.from_user else 0
+    if is_duplicate_callback(uid, callback.data or ""):
+        await callback.answer()
+        return
+    _, fmt, job_id = (callback.data or "").split(":", 2)
     job = await STORAGE.get_job(job_id)
     if not job:
         await callback.answer("Задача устарела.", show_alert=True)
@@ -2033,7 +2107,11 @@ async def on_download_format(callback: CallbackQuery) -> None:
 
 @router.callback_query(F.data.startswith("pack3:"))
 async def on_pack3_callback(callback: CallbackQuery, bot: Bot) -> None:
-    job_id = callback.data.split(":", 1)[1]
+    uid = callback.from_user.id if callback.from_user else 0
+    if is_duplicate_callback(uid, callback.data or ""):
+        await callback.answer()
+        return
+    job_id = (callback.data or "").split(":", 1)[1]
     await callback.answer()
     await bot.send_invoice(
         chat_id=callback.message.chat.id, title="Пакет 3×4K",
@@ -2046,7 +2124,11 @@ async def on_pack3_callback(callback: CallbackQuery, bot: Bot) -> None:
 
 @router.callback_query(F.data.startswith("heavy_menu:"))
 async def on_heavy_menu(callback: CallbackQuery) -> None:
-    job_id = callback.data.split(":", 1)[1]
+    uid = callback.from_user.id if callback.from_user else 0
+    if is_duplicate_callback(uid, callback.data or ""):
+        await callback.answer()
+        return
+    job_id = (callback.data or "").split(":", 1)[1]
     await callback.answer()
     await callback.message.answer(
         f"Платные эффекты и монтаж ({HEAVY_PRESET_STARS} ⭐ или бонус):\n<i>{SUPPORT_LINE}</i>",
@@ -2056,12 +2138,15 @@ async def on_heavy_menu(callback: CallbackQuery) -> None:
 
 @router.callback_query(F.data.startswith("heavy:"))
 async def on_heavy_callback(callback: CallbackQuery, bot: Bot) -> None:
-    _, job_id, effect = callback.data.split(":", 2)
+    uid = callback.from_user.id if callback.from_user else 0
+    if is_duplicate_callback(uid, callback.data or ""):
+        await callback.answer()
+        return
+    _, job_id, effect = (callback.data or "").split(":", 2)
     job = await STORAGE.get_job(job_id)
     if not job:
         await callback.answer("Задача устарела.", show_alert=True)
         return
-    uid = callback.from_user.id if callback.from_user else 0
     if not is_admin_user(uid) and not await STORAGE.consume_heavy_credit(uid):
         await callback.answer()
         await bot.send_invoice(
@@ -2079,7 +2164,11 @@ async def on_heavy_callback(callback: CallbackQuery, bot: Bot) -> None:
 
 @router.callback_query(F.data.startswith("enh_menu:"))
 async def on_enhance_menu(callback: CallbackQuery) -> None:
-    _, effect, job_id = callback.data.split(":", 2)
+    uid = callback.from_user.id if callback.from_user else 0
+    if is_duplicate_callback(uid, callback.data or ""):
+        await callback.answer()
+        return
+    _, effect, job_id = (callback.data or "").split(":", 2)
     await callback.answer()
     await callback.message.answer(
         f"Как отправить ({ENHANCE_TITLES.get(effect, effect)})?\n<i>{SUPPORT_LINE}</i>",
@@ -2089,13 +2178,16 @@ async def on_enhance_menu(callback: CallbackQuery) -> None:
 
 @router.callback_query(F.data.startswith("enh_send:"))
 async def on_enhance_send(callback: CallbackQuery, bot: Bot) -> None:
-    _, effect, mode_short, job_id = callback.data.split(":", 3)
+    uid = callback.from_user.id if callback.from_user else 0
+    if is_duplicate_callback(uid, callback.data or ""):
+        await callback.answer()
+        return
+    _, effect, mode_short, job_id = (callback.data or "").split(":", 3)
     job = await STORAGE.get_job(job_id)
     if not job:
         await callback.answer("Задача устарела.", show_alert=True)
         return
     mode: Literal["document", "video"] = "document" if mode_short == "doc" else "video"
-    uid = callback.from_user.id if callback.from_user else 0
     if effect == "4k" and not is_admin_user(uid):
         if await STORAGE.consume_free_4k_credit(uid, 1):
             await callback.answer("Запускаю 4K по бонусу...")
@@ -2186,6 +2278,8 @@ async def cleanup_loop() -> None:
 
 
 async def main() -> None:
+    BASE_DIR.mkdir(parents=True, exist_ok=True)
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
     await detect_capabilities()
     await ensure_tmp_space()
     bot = create_bot()
@@ -2193,7 +2287,7 @@ async def main() -> None:
     dp.include_router(router)
     cleaner = asyncio.create_task(cleanup_loop())
     try:
-        await dp.start_polling(bot)
+        await dp.start_polling(bot, drop_pending_updates=True)
     finally:
         cleaner.cancel()
         await bot.session.close()
