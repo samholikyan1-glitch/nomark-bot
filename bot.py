@@ -324,6 +324,79 @@ async def ensure_job_ready(job: JobRecord) -> JobRecord:
         return job
 
 
+async def run_ffmpeg_safe(
+    src: Path,
+    dst: Path,
+    vf: str,
+    preset: str = "veryfast",
+    crf: str = "23",
+    audio_copy: bool = False,
+) -> None:
+    base_args = [
+        "ffmpeg",
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        str(src),
+        "-vf",
+        vf,
+        "-pix_fmt",
+        "yuv420p",
+        "-c:v",
+        "libx264",
+        "-preset",
+        preset,
+        "-crf",
+        crf,
+        "-threads",
+        "2",
+        "-movflags",
+        "+faststart",
+        "-max_muxing_queue_size",
+        "1024",
+    ]
+    audio_args = ["-c:a", "copy"] if audio_copy else ["-c:a", "aac", "-b:a", "128k"]
+
+    code, _, err = await run_cmd(*base_args, *audio_args, str(dst))
+    if code == 0:
+        return
+
+    # Фолбэк: перекодируем аудио в AAC и пробуем без сложных флагов
+    fallback_vf = "scale=trunc(iw/2)*2:trunc(ih/2)*2"
+    code2, _, err2 = await run_cmd(
+        "ffmpeg",
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        str(src),
+        "-vf",
+        fallback_vf,
+        "-pix_fmt",
+        "yuv420p",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-crf",
+        "25",
+        "-threads",
+        "2",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "128k",
+        "-movflags",
+        "+faststart",
+        str(dst),
+    )
+    if code2 != 0:
+        raise RuntimeError(f"{err[-300:] or err2[-300:]}")
+
+
 async def render_video_resolution(job: JobRecord, height: int) -> Path:
     job = await ensure_job_ready(job)
     assert job.source_path is not None
@@ -331,27 +404,14 @@ async def render_video_resolution(job: JobRecord, height: int) -> Path:
     if dst.exists():
         return dst
 
-    code, _, err = await run_cmd(
-        "ffmpeg",
-        "-y",
-        "-i",
-        str(job.source_path),
-        "-vf",
-        f"scale=-2:{height}:flags=lanczos",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "fast",
-        "-crf",
-        "20",
-        "-c:a",
-        "aac",
-        "-b:a",
-        "192k",
-        str(dst),
+    vf = (
+        f"scale=-2:{height}:force_original_aspect_ratio=decrease:flags=lanczos,"
+        "crop=trunc(iw/2)*2:trunc(ih/2)*2"
     )
-    if code != 0:
-        raise RuntimeError(f"Ошибка ffmpeg ({height}p): {err[-400:]}")
+    try:
+        await run_ffmpeg_safe(job.source_path, dst, vf=vf, preset="veryfast", crf="23")
+    except Exception as exc:
+        raise RuntimeError(f"Ошибка ffmpeg ({height}p): {exc}") from exc
     return dst
 
 
@@ -365,6 +425,9 @@ async def render_audio_mp3(job: JobRecord) -> Path:
     code, _, err = await run_cmd(
         "ffmpeg",
         "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
         "-i",
         str(job.source_path),
         "-vn",
@@ -387,31 +450,32 @@ async def render_enhance(job: JobRecord, effect: Literal["4k", "90", "120"]) -> 
         return dst
 
     if effect == "4k":
-        vf = "scale=2160:-2:flags=lanczos"
+        vf = (
+            "scale=2160:-2:force_original_aspect_ratio=decrease:flags=lanczos,"
+            "crop=trunc(iw/2)*2:trunc(ih/2)*2"
+        )
     elif effect == "90":
-        vf = "minterpolate=fps=90:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1"
+        vf = (
+            "minterpolate=fps=90:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1,"
+            "crop=trunc(iw/2)*2:trunc(ih/2)*2"
+        )
     else:
-        vf = "minterpolate=fps=120:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1"
+        vf = (
+            "minterpolate=fps=120:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1,"
+            "crop=trunc(iw/2)*2:trunc(ih/2)*2"
+        )
 
-    code, _, err = await run_cmd(
-        "ffmpeg",
-        "-y",
-        "-i",
-        str(job.source_path),
-        "-vf",
-        vf,
-        "-c:v",
-        "libx264",
-        "-preset",
-        "medium",
-        "-crf",
-        "18",
-        "-c:a",
-        "copy",
-        str(dst),
-    )
-    if code != 0:
-        raise RuntimeError(f"Ошибка ffmpeg ({effect}): {err[-400:]}")
+    try:
+        await run_ffmpeg_safe(
+            job.source_path,
+            dst,
+            vf=vf,
+            preset="fast",
+            crf="20",
+            audio_copy=True,
+        )
+    except Exception as exc:
+        raise RuntimeError(f"Ошибка ffmpeg ({effect}): {exc}") from exc
     return dst
 
 
