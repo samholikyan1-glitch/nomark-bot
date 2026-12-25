@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import html
 import json
 import logging
@@ -13,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from aiogram import Bot, Dispatcher, F, Router
+from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.client.telegram import TelegramAPIServer
@@ -27,6 +28,7 @@ from aiogram.types import (
     LabeledPrice,
     Message,
     PreCheckoutQuery,
+    TelegramObject,
 )
 
 logging.basicConfig(
@@ -66,6 +68,29 @@ ENHANCE_TITLES: dict[str, str] = {
 CLOCK_FRAMES = ("⏳", "⌛")
 TIMER_FRAMES = ("⏱", "⏲")
 JOB_LOCKS: dict[str, asyncio.Lock] = {}
+
+SEEN_UPDATES: dict[str, float] = {}
+SEEN_TTL_SEC = 120.0
+
+
+class DeduplicateUpdatesMiddleware(BaseMiddleware):
+    async def __call__(self, handler, event: TelegramObject, data: dict):
+        key: str | None = None
+        if isinstance(event, Message):
+            key = f"msg:{event.chat.id}:{event.message_id}"
+        elif isinstance(event, CallbackQuery):
+            key = f"cb:{event.id}"
+
+        if key:
+            now = time.monotonic()
+            expired = [k for k, ts in SEEN_UPDATES.items() if now - ts > SEEN_TTL_SEC]
+            for k in expired:
+                SEEN_UPDATES.pop(k, None)
+            if key in SEEN_UPDATES:
+                return None
+            SEEN_UPDATES[key] = now
+
+        return await handler(event, data)
 
 
 @dataclass
@@ -226,6 +251,37 @@ class Storage:
 
 
 STORAGE = Storage(DB_PATH)
+
+
+def prepare_cookies_file() -> str | None:
+    cookies_file = Path(os.getenv("YTDLP_COOKIES_FILE", "/tmp/yt_cookies.txt"))
+    cookies_b64 = os.getenv("YTDLP_COOKIES_B64", "").strip()
+    cookies_txt = os.getenv("YTDLP_COOKIES_TEXT", "")
+
+    if cookies_b64:
+        try:
+            raw = base64.b64decode(cookies_b64)
+            cookies_file.parent.mkdir(parents=True, exist_ok=True)
+            cookies_file.write_bytes(raw)
+            os.environ["YTDLP_COOKIES_FILE"] = str(cookies_file)
+            logger.info("Loaded yt-dlp cookies from YTDLP_COOKIES_B64 -> %s", cookies_file)
+            return str(cookies_file)
+        except Exception:
+            logger.exception("Failed to decode YTDLP_COOKIES_B64")
+
+    if cookies_txt.strip():
+        cookies_file.parent.mkdir(parents=True, exist_ok=True)
+        normalized = cookies_txt.replace("\r\n", "\n")
+        cookies_file.write_text(normalized, encoding="utf-8")
+        os.environ["YTDLP_COOKIES_FILE"] = str(cookies_file)
+        logger.info("Loaded yt-dlp cookies from YTDLP_COOKIES_TEXT -> %s", cookies_file)
+        return str(cookies_file)
+
+    if cookies_file.exists():
+        logger.info("Using existing yt-dlp cookies file: %s", cookies_file)
+        return str(cookies_file)
+
+    return None
 
 
 def is_admin_user(user_id: int | None) -> bool:
@@ -525,7 +581,8 @@ async def ensure_job_ready(job: JobRecord, progress: ActiveProgress | None = Non
             progress.smoothed_speed = None
 
         out_template = str(job.work_dir / "source.%(ext)s")
-        proc = await asyncio.create_subprocess_exec(
+        cookies_file = os.getenv("YTDLP_COOKIES_FILE", "").strip()
+        cmd = [
             "yt-dlp",
             "--no-playlist",
             "--newline",
@@ -535,7 +592,13 @@ async def ensure_job_ready(job: JobRecord, progress: ActiveProgress | None = Non
             "mp4",
             "-o",
             out_template,
-            job.url,
+        ]
+        if cookies_file and Path(cookies_file).exists():
+            cmd += ["--cookies", cookies_file]
+        cmd.append(job.url)
+
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
@@ -1316,9 +1379,14 @@ async def cleanup_loop() -> None:
 
 
 async def main() -> None:
+    prepare_cookies_file()
     bot = create_bot()
     dp = Dispatcher()
+    dp.message.middleware(DeduplicateUpdatesMiddleware())
+    dp.callback_query.middleware(DeduplicateUpdatesMiddleware())
     dp.include_router(router)
+
+    await bot.delete_webhook(drop_pending_updates=True)
 
     cleaner = asyncio.create_task(cleanup_loop())
     try:
