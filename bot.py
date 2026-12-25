@@ -2,7 +2,9 @@ import asyncio
 import logging
 import os
 import re
+import time
 import uuid
+from dataclasses import dataclass
 from pathlib import Path
 
 from aiogram import Bot, Dispatcher, F, types
@@ -32,7 +34,8 @@ PRICE_UPSCALE = 15
 PRICE_FPS_90 = 25
 PRICE_FPS_120 = 35
 
-MAX_INTERPOLATE_SECONDS = 25  # Защита Railway от зависания на длинных видео
+MAX_INTERPOLATE_SECONDS = 25
+RENDER_TIMEOUT_SECONDS = 420
 
 DOWNLOAD_DIR = Path("downloads")
 DOWNLOAD_DIR.mkdir(exist_ok=True)
@@ -48,8 +51,18 @@ URL_RE = re.compile(
     re.IGNORECASE,
 )
 
+
+@dataclass
+class ActiveRender:
+    job_id: str
+    label: str
+    started_at: float
+    proc: asyncio.subprocess.Process | None = None
+
+
 PENDING_JOBS: dict[str, dict] = {}
 PENDING_MEDIA: dict[str, Path] = {}
+ACTIVE_RENDERS: dict[int, ActiveRender] = {}
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
@@ -142,9 +155,13 @@ def _download_media_sync(url: str, mode: str, job_id: str) -> Path:
     raise FileNotFoundError("Не удалось найти скачанный файл.")
 
 
-async def run_ffmpeg_effect(input_path: Path, output_path: Path, effect: str) -> None:
+async def run_ffmpeg_effect(
+    input_path: Path,
+    output_path: Path,
+    effect: str,
+    render_state: ActiveRender,
+) -> None:
     if effect == "upscale_lite":
-        # Лёгкий режим (~25-30% прироста без нагрузки на контейнер)
         cmd = [
             "ffmpeg", "-y", "-i", str(input_path),
             "-vf", "scale=trunc(iw*1.25/2)*2:trunc(ih*1.25/2)*2:flags=bilinear,cas=0.25",
@@ -152,23 +169,51 @@ async def run_ffmpeg_effect(input_path: Path, output_path: Path, effect: str) ->
             "-c:a", "copy",
             str(output_path),
         ]
-    elif effect in ("fps90", "fps120"):
-        target_fps = 90 if effect == "fps90" else 120
+    elif effect == "fps90":
         duration = await get_video_duration(input_path)
         if duration > MAX_INTERPOLATE_SECONDS:
             raise RuntimeError(
-                f"Плавность {target_fps} FPS доступна для роликов до {MAX_INTERPOLATE_SECONDS} сек (сейчас {duration:.0f} сек)."
+                f"90 FPS доступен для роликов до {MAX_INTERPOLATE_SECONDS} сек (сейчас {duration:.0f} сек)."
             )
-        # Полная интерполяция кадров для реальной плавности
+        # 90 FPS: облегчённый профиль (слабее и быстрее 120 FPS)
+        vf = "minterpolate=fps=90:mi_mode=mci:mc_mode=obmc:me_mode=esa:vsbmc=0:scd=none"
+        cmd = [
+            "ffmpeg", "-y", "-i", str(input_path),
+            "-vf", vf,
+            "-c:v", "libx264",
+            "-preset", "veryfast",
+            "-crf", "22",
+            "-b:v", "8M",
+            "-maxrate", "12M",
+            "-bufsize", "16M",
+            "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "192k",
+            "-movflags", "+faststart",
+            str(output_path),
+        ]
+    elif effect == "fps120":
+        duration = await get_video_duration(input_path)
+        if duration > MAX_INTERPOLATE_SECONDS:
+            raise RuntimeError(
+                f"120 FPS (HQ) доступен для роликов до {MAX_INTERPOLATE_SECONDS} сек (сейчас {duration:.0f} сек)."
+            )
+        # 120 FPS: максимальное качество и высокий битрейт
         vf = (
-            f"minterpolate=fps={target_fps}:mi_mode=mci:mc_mode=aobmc:"
-            f"me_mode=bidir:vsbmc=1:scd=fdiff"
+            "minterpolate=fps=120:mi_mode=mci:mc_mode=aobmc:"
+            "me_mode=bidir:vsbmc=1:scd=fdiff"
         )
         cmd = [
             "ffmpeg", "-y", "-i", str(input_path),
             "-vf", vf,
-            "-c:v", "libx264", "-preset", "medium", "-crf", "18",
-            "-c:a", "copy",
+            "-c:v", "libx264",
+            "-preset", "medium",
+            "-crf", "16",
+            "-b:v", "25M",
+            "-maxrate", "35M",
+            "-bufsize", "50M",
+            "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "320k",
+            "-movflags", "+faststart",
             str(output_path),
         ]
     else:
@@ -179,14 +224,50 @@ async def run_ffmpeg_effect(input_path: Path, output_path: Path, effect: str) ->
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
-    _, stderr = await proc.communicate()
+    render_state.proc = proc
+
+    try:
+        _, stderr = await asyncio.wait_for(
+            proc.communicate(),
+            timeout=RENDER_TIMEOUT_SECONDS,
+        )
+    except asyncio.TimeoutError:
+        proc.kill()
+        await proc.communicate()
+        raise RuntimeError(f"Превышен лимит ожидания ({RENDER_TIMEOUT_SECONDS} сек).")
+    except Exception:
+        if proc.returncode is None:
+            proc.kill()
+            await proc.communicate()
+        raise
+
     if proc.returncode != 0:
         raise RuntimeError(stderr.decode(errors="ignore")[:300])
+
+
+async def _heartbeat_status(
+    status_msg: types.Message,
+    render_state: ActiveRender,
+    stop_event: asyncio.Event,
+) -> None:
+    while not stop_event.is_set():
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=20)
+            break
+        except asyncio.TimeoutError:
+            elapsed = int(time.monotonic() - render_state.started_at)
+            try:
+                await status_msg.edit_text(
+                    f"⏳ Подождите, видео готовится ({render_state.label})... прошло {elapsed} сек."
+                )
+            except Exception:
+                pass
 
 
 async def process_fx_and_send(
     message: types.Message,
     status_msg: types.Message,
+    user_id: int,
     job_id: str,
     effect: str,
 ):
@@ -195,17 +276,27 @@ async def process_fx_and_send(
         await status_msg.edit_text("Файл уже удалился. Скинь ссылку ещё раз.")
         return
 
-    meta = {
-        "upscale_lite": ("Апскейл 4К (лайт)", PRICE_UPSCALE),
-        "fps90": ("Плавность 90 FPS", PRICE_FPS_90),
-        "fps120": ("Плавность 120 FPS", PRICE_FPS_120),
+    labels = {
+        "upscale_lite": "Апскейл 4К (лайт)",
+        "fps90": "90 FPS (лайт)",
+        "fps120": "120 FPS (HQ)",
     }
-    label, _ = meta.get(effect, (effect, 0))
+    label = labels.get(effect, effect)
     output_path = DOWNLOAD_DIR / f"fx_{effect}_{job_id}.mp4"
     should_delete_input = False
 
+    render_state = ActiveRender(
+        job_id=job_id,
+        label=label,
+        started_at=time.monotonic(),
+    )
+    ACTIVE_RENDERS[user_id] = render_state
+    stop_event = asyncio.Event()
+    heartbeat_task = asyncio.create_task(_heartbeat_status(status_msg, render_state, stop_event))
+
     try:
-        await run_ffmpeg_effect(input_path, output_path, effect)
+        logging.info("Render start user=%s job=%s effect=%s", user_id, job_id, effect)
+        await run_ffmpeg_effect(input_path, output_path, effect, render_state)
         size_mb = output_path.stat().st_size / (1024 * 1024)
         if size_mb > 49:
             await status_msg.edit_text(
@@ -219,9 +310,15 @@ async def process_fx_and_send(
         )
         await status_msg.delete()
         should_delete_input = True
+        logging.info("Render done user=%s job=%s size=%.1fMB", user_id, job_id, size_mb)
     except Exception as e:
+        logging.exception("Render error user=%s job=%s", user_id, job_id)
         await status_msg.edit_text(f"Ошибка при обработке ({label}): {e}")
     finally:
+        stop_event.set()
+        heartbeat_task.cancel()
+        if ACTIVE_RENDERS.get(user_id) is render_state:
+            ACTIVE_RENDERS.pop(user_id, None)
         if output_path.exists():
             try:
                 output_path.unlink()
@@ -240,16 +337,24 @@ async def process_fx_and_send(
 async def cmd_start(message: types.Message):
     await message.answer(
         "Скинь ссылку на **TikTok**, **Instagram** или **YouTube / Shorts**.\n"
-        "После скачивания можно выбрать **Апскейл 4К** за звёзды (лёгкий режим) "
-        "или отдельную обработку **плавности 90 / 120 FPS**.",
+        "После скачивания доступны **Апскейл 4К**, **90 FPS** (быстрее и проще) "
+        "и **120 FPS HQ** (максимальное качество и высокий битрейт, файлом).",
         parse_mode="Markdown",
     )
 
 
 @dp.message(F.text)
-async def handle_link(message: types.Message):
+async def handle_text(message: types.Message):
     url = extract_url(message.text)
     if not url:
+        user_id = message.from_user.id if message.from_user else 0
+        active = ACTIVE_RENDERS.get(user_id)
+        if active and (active.proc is None or active.proc.returncode is None):
+            elapsed = int(time.monotonic() - active.started_at)
+            await message.answer(
+                f"⏳ Подождите, видео готовится ({active.label}). Прошло {elapsed} сек — процесс ещё жив."
+            )
+            return
         await message.answer("Пришли корректную ссылку на TikTok, Instagram или YouTube.")
         return
 
@@ -312,11 +417,11 @@ async def on_download_choice(callback: types.CallbackQuery):
             )
             kb.row()
             kb.button(
-                text=f"⚡ Плавность 90 FPS ({PRICE_FPS_90} ⭐)",
+                text=f"⚡ 90 FPS ({PRICE_FPS_90} ⭐)",
                 callback_data=f"buy_fx:{media_id}:fps90",
             )
             kb.button(
-                text=f"🚀 Плавность 120 FPS ({PRICE_FPS_120} ⭐)",
+                text=f"🚀 120 FPS HQ ({PRICE_FPS_120} ⭐)",
                 callback_data=f"buy_fx:{media_id}:fps120",
             )
             kb.adjust(1, 2)
@@ -343,17 +448,21 @@ async def buy_fx(callback: types.CallbackQuery):
 
     invoices = {
         "upscale_lite": ("Апскейл 4К", "Лёгкий апскейл (~25-30%) без нагрузки на сервер", PRICE_UPSCALE),
-        "fps90": ("Плавность 90 FPS", "Полная интерполяция кадров до 90 FPS", PRICE_FPS_90),
-        "fps120": ("Плавность 120 FPS", "Полная интерполяция кадров до 120 FPS", PRICE_FPS_120),
+        "fps90": ("90 FPS", "Облегчённая интерполяция до 90 FPS", PRICE_FPS_90),
+        "fps120": ("120 FPS HQ", "Максимальное качество и высокий битрейт 120 FPS", PRICE_FPS_120),
     }
     if effect not in invoices:
         await callback.answer("Неизвестный режим.", show_alert=True)
         return
 
-    if callback.from_user and callback.from_user.id in ADMIN_IDS:
+    user_id = callback.from_user.id if callback.from_user else 0
+    if user_id in ADMIN_IDS:
+        if user_id in ACTIVE_RENDERS:
+            await callback.answer("У тебя уже идёт обработка видео.", show_alert=True)
+            return
         await callback.answer("Режим админа: без оплаты")
         status_msg = await callback.message.answer("🛠 Запускаю обработку (админ-доступ)...")
-        asyncio.create_task(process_fx_and_send(callback.message, status_msg, media_id, effect))
+        asyncio.create_task(process_fx_and_send(callback.message, status_msg, user_id, media_id, effect))
         return
 
     title, desc, price = invoices[effect]
@@ -380,8 +489,9 @@ async def on_successful_payment(message: types.Message):
         return
 
     effect, media_id = payload.split(":", 1)
+    user_id = message.from_user.id if message.from_user else 0
     status_msg = await message.answer("✅ Оплата прошла! Запускаю обработку...")
-    asyncio.create_task(process_fx_and_send(message, status_msg, media_id, effect))
+    asyncio.create_task(process_fx_and_send(message, status_msg, user_id, media_id, effect))
 
 
 async def main():
