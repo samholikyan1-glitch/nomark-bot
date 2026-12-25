@@ -332,7 +332,24 @@ async def run_ffmpeg_safe(
     crf: str = "23",
     audio_copy: bool = False,
 ) -> None:
-    base_args = [
+    audio_args = (
+        ["-c:a", "copy"]
+        if audio_copy
+        else [
+            "-af",
+            "aresample=async=1:first_pts=0",
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+        ]
+    )
+
+    code, _, err = await run_cmd(
         "ffmpeg",
         "-y",
         "-hide_banner",
@@ -352,18 +369,17 @@ async def run_ffmpeg_safe(
         crf,
         "-threads",
         "2",
+        *audio_args,
         "-movflags",
         "+faststart",
         "-max_muxing_queue_size",
         "1024",
-    ]
-    audio_args = ["-c:a", "copy"] if audio_copy else ["-c:a", "aac", "-b:a", "128k"]
-
-    code, _, err = await run_cmd(*base_args, *audio_args, str(dst))
+        str(dst),
+    )
     if code == 0:
         return
 
-    # Фолбэк: перекодируем аудио в AAC и пробуем без сложных флагов
+    # Фолбэк 1: перекодируем видео с чётким стерео-звуком 48 кГц
     fallback_vf = "scale=trunc(iw/2)*2:trunc(ih/2)*2"
     code2, _, err2 = await run_cmd(
         "ffmpeg",
@@ -385,6 +401,12 @@ async def run_ffmpeg_safe(
         "25",
         "-threads",
         "2",
+        "-af",
+        "aresample=async=1:first_pts=0",
+        "-ar",
+        "48000",
+        "-ac",
+        "2",
         "-c:a",
         "aac",
         "-b:a",
@@ -393,8 +415,37 @@ async def run_ffmpeg_safe(
         "+faststart",
         str(dst),
     )
-    if code2 != 0:
-        raise RuntimeError(f"{err[-300:] or err2[-300:]}")
+    if code2 == 0:
+        return
+
+    # Фолбэк 2: если звук всё равно битый — отдаём видео без аудиодорожки
+    code3, _, err3 = await run_cmd(
+        "ffmpeg",
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        str(src),
+        "-vf",
+        fallback_vf,
+        "-pix_fmt",
+        "yuv420p",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-crf",
+        "25",
+        "-threads",
+        "2",
+        "-an",
+        "-movflags",
+        "+faststart",
+        str(dst),
+    )
+    if code3 != 0:
+        raise RuntimeError(f"{err[-250:] or err2[-250:] or err3[-250:]}")
 
 
 async def render_video_resolution(job: JobRecord, height: int) -> Path:
@@ -431,6 +482,12 @@ async def render_audio_mp3(job: JobRecord) -> Path:
         "-i",
         str(job.source_path),
         "-vn",
+        "-af",
+        "aresample=async=1:first_pts=0",
+        "-ar",
+        "48000",
+        "-ac",
+        "2",
         "-c:a",
         "libmp3lame",
         "-q:a",
