@@ -15,6 +15,19 @@ logging.basicConfig(level=logging.INFO)
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "ТВОЙ_ТОКЕН_ИЗ_BOTFATHER")
 
+
+def _parse_admin_ids() -> set[int]:
+    raw = os.getenv("ADMIN_IDS", "6040416043")
+    result: set[int] = set()
+    for part in raw.split(","):
+        part = part.strip()
+        if part.isdigit():
+            result.add(int(part))
+    return result
+
+
+ADMIN_IDS: set[int] = _parse_admin_ids()
+
 PRICE_UPSCALE = 15
 PRICE_FPS_90 = 25
 PRICE_FPS_120 = 35
@@ -335,6 +348,12 @@ async def buy_fx(callback: types.CallbackQuery):
     }
     if effect not in invoices:
         await callback.answer("Неизвестный режим.", show_alert=True)
+        return
+
+    if callback.from_user and callback.from_user.id in ADMIN_IDS:
+        await callback.answer("Режим админа: без оплаты")
+        status_msg = await callback.message.answer("🛠 Запускаю обработку (админ-доступ)...")
+        asyncio.create_task(process_fx_and_send(callback.message, status_msg, media_id, effect))
         return
 
     title, desc, price = invoices[effect]
