@@ -14,10 +14,20 @@ import yt_dlp
 logging.basicConfig(level=logging.INFO)
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "ТВОЙ_ТОКЕН_ИЗ_BOTFATHER")
-UPSCALE_PRICE_STARS = 25
+
+PRICE_UPSCALE = 15
+PRICE_FPS_90 = 25
+PRICE_FPS_120 = 35
+
+MAX_INTERPOLATE_SECONDS = 25  # Защита Railway от зависания на длинных видео
 
 DOWNLOAD_DIR = Path("downloads")
 DOWNLOAD_DIR.mkdir(exist_ok=True)
+
+COOKIES_PATH = Path("cookies.txt")
+YT_COOKIES = os.getenv("YT_COOKIES")
+if YT_COOKIES:
+    COOKIES_PATH.write_text(YT_COOKIES, encoding="utf-8")
 
 URL_RE = re.compile(
     r"https?://(?:www\.|m\.|vm\.|vt\.|music\.)?"
@@ -25,9 +35,8 @@ URL_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Временное хранилище задач
 PENDING_JOBS: dict[str, dict] = {}
-PENDING_UPSCALE: dict[str, Path] = {}
+PENDING_MEDIA: dict[str, Path] = {}
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
@@ -42,6 +51,23 @@ def extract_url(text: str | None) -> str | None:
     return match.group(0).rstrip(").,]>\"'")
 
 
+async def get_video_duration(path: Path) -> float:
+    proc = await asyncio.create_subprocess_exec(
+        "ffprobe",
+        "-v", "error",
+        "-show_entries", "format=duration",
+        "-of", "default=noprint_wrappers=1:nokey=1",
+        str(path),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    out, _ = await proc.communicate()
+    try:
+        return float(out.decode().strip())
+    except Exception:
+        return 0.0
+
+
 def _download_media_sync(url: str, mode: str, job_id: str) -> Path:
     out_tmpl = str(DOWNLOAD_DIR / f"{job_id}.%(ext)s")
 
@@ -54,6 +80,9 @@ def _download_media_sync(url: str, mode: str, job_id: str) -> Path:
             "youtube": {"player_client": ["android", "web"]},
         },
     }
+
+    if COOKIES_PATH.exists():
+        common_opts["cookiefile"] = str(COOKIES_PATH)
 
     if mode == "audio":
         ydl_opts = {
@@ -74,7 +103,6 @@ def _download_media_sync(url: str, mode: str, job_id: str) -> Path:
             "merge_output_format": "mp4",
         }
     else:
-        # sd_doc / sd_vid
         ydl_opts = {
             **common_opts,
             "format": "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/best",
@@ -101,15 +129,38 @@ def _download_media_sync(url: str, mode: str, job_id: str) -> Path:
     raise FileNotFoundError("Не удалось найти скачанный файл.")
 
 
-async def run_ffmpeg_upscale_x2(input_path: Path, output_path: Path) -> None:
-    # Реальный апскейл x2 + резкость через ffmpeg (без тяжёлого 4K-рендера на сервере)
-    cmd = [
-        "ffmpeg", "-y", "-i", str(input_path),
-        "-vf", "scale=iw*2:ih*2:flags=lanczos,cas=0.6",
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
-        "-c:a", "copy",
-        str(output_path),
-    ]
+async def run_ffmpeg_effect(input_path: Path, output_path: Path, effect: str) -> None:
+    if effect == "upscale_lite":
+        # Лёгкий режим (~25-30% прироста без нагрузки на контейнер)
+        cmd = [
+            "ffmpeg", "-y", "-i", str(input_path),
+            "-vf", "scale=trunc(iw*1.25/2)*2:trunc(ih*1.25/2)*2:flags=bilinear,cas=0.25",
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "24",
+            "-c:a", "copy",
+            str(output_path),
+        ]
+    elif effect in ("fps90", "fps120"):
+        target_fps = 90 if effect == "fps90" else 120
+        duration = await get_video_duration(input_path)
+        if duration > MAX_INTERPOLATE_SECONDS:
+            raise RuntimeError(
+                f"Плавность {target_fps} FPS доступна для роликов до {MAX_INTERPOLATE_SECONDS} сек (сейчас {duration:.0f} сек)."
+            )
+        # Полная интерполяция кадров для реальной плавности
+        vf = (
+            f"minterpolate=fps={target_fps}:mi_mode=mci:mc_mode=aobmc:"
+            f"me_mode=bidir:vsbmc=1:scd=fdiff"
+        )
+        cmd = [
+            "ffmpeg", "-y", "-i", str(input_path),
+            "-vf", vf,
+            "-c:v", "libx264", "-preset", "medium", "-crf", "18",
+            "-c:a", "copy",
+            str(output_path),
+        ]
+    else:
+        raise ValueError("Неизвестный режим обработки")
+
     proc = await asyncio.create_subprocess_exec(
         *cmd,
         stdout=asyncio.subprocess.PIPE,
@@ -120,34 +171,54 @@ async def run_ffmpeg_upscale_x2(input_path: Path, output_path: Path) -> None:
         raise RuntimeError(stderr.decode(errors="ignore")[:300])
 
 
-async def process_upscale_and_send(message: types.Message, status_msg: types.Message, job_id: str):
-    input_path = PENDING_UPSCALE.pop(job_id, None)
+async def process_fx_and_send(
+    message: types.Message,
+    status_msg: types.Message,
+    job_id: str,
+    effect: str,
+):
+    input_path = PENDING_MEDIA.get(job_id)
     if not input_path or not input_path.exists():
         await status_msg.edit_text("Файл уже удалился. Скинь ссылку ещё раз.")
         return
 
-    output_path = DOWNLOAD_DIR / f"upscaled_4k_{job_id}.mp4"
+    meta = {
+        "upscale_lite": ("Апскейл 4К (лайт)", PRICE_UPSCALE),
+        "fps90": ("Плавность 90 FPS", PRICE_FPS_90),
+        "fps120": ("Плавность 120 FPS", PRICE_FPS_120),
+    }
+    label, _ = meta.get(effect, (effect, 0))
+    output_path = DOWNLOAD_DIR / f"fx_{effect}_{job_id}.mp4"
+    should_delete_input = False
+
     try:
-        await run_ffmpeg_upscale_x2(input_path, output_path)
+        await run_ffmpeg_effect(input_path, output_path, effect)
         size_mb = output_path.stat().st_size / (1024 * 1024)
         if size_mb > 49:
             await status_msg.edit_text(
-                f"Файл после обработки весит {size_mb:.1f} МБ — это больше лимита Telegram Bot API (~50 МБ)."
+                f"{label} получился {size_mb:.1f} МБ — это больше лимита Telegram Bot API (~50 МБ)."
             )
             return
 
         await message.answer_document(
             document=FSInputFile(str(output_path)),
-            caption=f"✨ Готово! Апскейл 4К отправлен файлом ({size_mb:.1f} МБ).",
+            caption=f"Готово: {label} ({size_mb:.1f} МБ).",
         )
         await status_msg.delete()
+        should_delete_input = True
     except Exception as e:
-        await status_msg.edit_text(f"Ошибка при Апскейл 4К: {e}")
+        await status_msg.edit_text(f"Ошибка при обработке ({label}): {e}")
     finally:
-        for p in (input_path, output_path):
+        if output_path.exists():
             try:
-                if p.exists():
-                    p.unlink()
+                output_path.unlink()
+            except Exception:
+                pass
+        if should_delete_input:
+            PENDING_MEDIA.pop(job_id, None)
+            try:
+                if input_path.exists():
+                    input_path.unlink()
             except Exception:
                 pass
 
@@ -155,8 +226,9 @@ async def process_upscale_and_send(message: types.Message, status_msg: types.Mes
 @dp.message(CommandStart())
 async def cmd_start(message: types.Message):
     await message.answer(
-        "Привет! Скинь ссылку на **TikTok**, **Instagram Reels/пост** или **YouTube / Shorts**.\n\n"
-        "Можно скачать видео в плеере, файлом (без сжатия), вытащить MP3 или сделать **Апскейл 4К** за звёзды.",
+        "Скинь ссылку на **TikTok**, **Instagram** или **YouTube / Shorts**.\n"
+        "После скачивания можно выбрать **Апскейл 4К** за звёзды (лёгкий режим) "
+        "или отдельную обработку **плавности 90 / 120 FPS**.",
         parse_mode="Markdown",
     )
 
@@ -193,7 +265,7 @@ async def on_download_choice(callback: types.CallbackQuery):
         return
 
     await callback.answer()
-    status_msg = await callback.message.edit_text("⏳ Скачиваю медиа, подожди...")
+    status_msg = await callback.message.edit_text("⏳ Скачиваю медиа...")
 
     try:
         file_path = await asyncio.to_thread(_download_media_sync, job["url"], mode, job_id)
@@ -202,7 +274,7 @@ async def on_download_choice(callback: types.CallbackQuery):
         if size_mb > 49:
             file_path.unlink(missing_ok=True)
             await status_msg.edit_text(
-                f"Файл весит {size_mb:.1f} МБ — это больше лимита Telegram Bot API (~50 МБ). Попробуй формат попроще."
+                f"Файл весит {size_mb:.1f} МБ — выше лимита Bot API (~50 МБ)."
             )
             return
 
@@ -217,18 +289,28 @@ async def on_download_choice(callback: types.CallbackQuery):
         await status_msg.delete()
 
         if mode in ("sd_vid", "hd_vid", "sd_doc", "hd_doc"):
-            upscale_id = uuid.uuid4().hex[:10]
-            PENDING_UPSCALE[upscale_id] = file_path
+            media_id = uuid.uuid4().hex[:10]
+            PENDING_MEDIA[media_id] = file_path
 
             kb = InlineKeyboardBuilder()
             kb.button(
-                text=f"✨ Апскейл 4К ({UPSCALE_PRICE_STARS} ⭐)",
-                callback_data=f"buy_upscale:{upscale_id}",
+                text=f"✨ Апскейл 4К ({PRICE_UPSCALE} ⭐)",
+                callback_data=f"buy_fx:{media_id}:upscale_lite",
             )
+            kb.row()
+            kb.button(
+                text=f"⚡ Плавность 90 FPS ({PRICE_FPS_90} ⭐)",
+                callback_data=f"buy_fx:{media_id}:fps90",
+            )
+            kb.button(
+                text=f"🚀 Плавность 120 FPS ({PRICE_FPS_120} ⭐)",
+                callback_data=f"buy_fx:{media_id}:fps120",
+            )
+            kb.adjust(1, 2)
+
             await callback.message.answer(
-                "Нужен **Апскейл 4К** файлом без сжатия?",
+                "Дополнительная обработка (файл без сжатия):",
                 reply_markup=kb.as_markup(),
-                parse_mode="Markdown",
             )
         else:
             file_path.unlink(missing_ok=True)
@@ -238,20 +320,30 @@ async def on_download_choice(callback: types.CallbackQuery):
         await status_msg.edit_text(f"Не удалось скачать: {e}")
 
 
-@dp.callback_query(F.data.startswith("buy_upscale:"))
-async def buy_upscale(callback: types.CallbackQuery):
-    upscale_id = callback.data.split(":", 1)[1]
-    file_path = PENDING_UPSCALE.get(upscale_id)
+@dp.callback_query(F.data.startswith("buy_fx:"))
+async def buy_fx(callback: types.CallbackQuery):
+    _, media_id, effect = callback.data.split(":", 2)
+    file_path = PENDING_MEDIA.get(media_id)
     if not file_path or not file_path.exists():
         await callback.answer("Файл уже удалился, скачай видео заново.", show_alert=True)
         return
 
+    invoices = {
+        "upscale_lite": ("Апскейл 4К", "Лёгкий апскейл (~25-30%) без нагрузки на сервер", PRICE_UPSCALE),
+        "fps90": ("Плавность 90 FPS", "Полная интерполяция кадров до 90 FPS", PRICE_FPS_90),
+        "fps120": ("Плавность 120 FPS", "Полная интерполяция кадров до 120 FPS", PRICE_FPS_120),
+    }
+    if effect not in invoices:
+        await callback.answer("Неизвестный режим.", show_alert=True)
+        return
+
+    title, desc, price = invoices[effect]
     await callback.message.answer_invoice(
-        title="Апскейл 4К",
-        description="Повышение чёткости x2 и отправка готовым файлом",
-        payload=upscale_id,
+        title=title,
+        description=desc,
+        payload=f"{effect}:{media_id}",
         currency="XTR",
-        prices=[LabeledPrice(label="Апскейл 4К (1 видео)", amount=UPSCALE_PRICE_STARS)],
+        prices=[LabeledPrice(label=title, amount=price)],
     )
     await callback.answer()
 
@@ -263,9 +355,14 @@ async def on_pre_checkout(pre_checkout_query: PreCheckoutQuery):
 
 @dp.message(F.successful_payment)
 async def on_successful_payment(message: types.Message):
-    upscale_id = message.successful_payment.invoice_payload
-    status_msg = await message.answer("✅ Оплата прошла! Запускаю Апскейл 4К...")
-    asyncio.create_task(process_upscale_and_send(message, status_msg, upscale_id))
+    payload = message.successful_payment.invoice_payload
+    if ":" not in payload:
+        await message.answer("Оплата прошла, но не удалось определить режим.")
+        return
+
+    effect, media_id = payload.split(":", 1)
+    status_msg = await message.answer("✅ Оплата прошла! Запускаю обработку...")
+    asyncio.create_task(process_fx_and_send(message, status_msg, media_id, effect))
 
 
 async def main():
