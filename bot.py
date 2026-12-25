@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from aiogram import Bot, Dispatcher, F, types
+from aiogram.client.session.aiohttp import AiohttpSession
+from aiogram.client.telegram import TelegramAPIServer
 from aiogram.filters import CommandStart
 from aiogram.types import FSInputFile, LabeledPrice, PreCheckoutQuery
 from aiogram.utils.keyboard import InlineKeyboardBuilder
@@ -16,6 +18,8 @@ import yt_dlp
 logging.basicConfig(level=logging.INFO)
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "ТВОЙ_ТОКЕН_ИЗ_BOTFATHER")
+BOT_API_SERVER_URL = os.getenv("BOT_API_SERVER_URL", "").strip()
+MAX_FILE_SIZE_MB = float(os.getenv("MAX_FILE_SIZE_MB", "1900"))
 
 
 def _parse_admin_ids() -> set[int]:
@@ -37,6 +41,13 @@ PRICE_FPS_120 = 35
 MAX_INTERPOLATE_SECONDS = 25
 RENDER_TIMEOUT_SECONDS = 420
 
+# Примерные множители рендера (сек обработки на 1 сек видео)
+ETA_MULTIPLIERS = {
+    "upscale_lite": 1.2,
+    "fps90": 14.0,
+    "fps120": 28.0,
+}
+
 DOWNLOAD_DIR = Path("downloads")
 DOWNLOAD_DIR.mkdir(exist_ok=True)
 
@@ -57,6 +68,7 @@ class ActiveRender:
     job_id: str
     label: str
     started_at: float
+    estimated_total_sec: float
     proc: asyncio.subprocess.Process | None = None
 
 
@@ -64,7 +76,18 @@ PENDING_JOBS: dict[str, dict] = {}
 PENDING_MEDIA: dict[str, Path] = {}
 ACTIVE_RENDERS: dict[int, ActiveRender] = {}
 
-bot = Bot(token=BOT_TOKEN)
+
+def _build_bot() -> Bot:
+    if BOT_API_SERVER_URL:
+        server = TelegramAPIServer.from_base(BOT_API_SERVER_URL, is_local=True)
+        session = AiohttpSession(api=server)
+        logging.info("Using local Bot API server: %s", BOT_API_SERVER_URL)
+        return Bot(token=BOT_TOKEN, session=session)
+    logging.warning("BOT_API_SERVER_URL not set; cloud Bot API still enforces ~50 MB upload limit.")
+    return Bot(token=BOT_TOKEN)
+
+
+bot = _build_bot()
 dp = Dispatcher()
 
 
@@ -75,6 +98,23 @@ def extract_url(text: str | None) -> str | None:
     if not match:
         return None
     return match.group(0).rstrip(").,]>\"'")
+
+
+def _format_eta_text(active: ActiveRender) -> str:
+    elapsed = int(time.monotonic() - active.started_at)
+    est = int(active.estimated_total_sec)
+    if est <= 0:
+        return f"⏳ Подождите, видео готовится ({active.label}). Прошло {elapsed} сек."
+    remaining = est - elapsed
+    if remaining > 5:
+        return (
+            f"⏳ Подождите, видео готовится ({active.label}). "
+            f"Прошло {elapsed} сек, примерно осталось ~{remaining} сек (оценка ~{est} сек)."
+        )
+    return (
+        f"⏳ Подождите, видео готовится ({active.label}). "
+        f"Прошло {elapsed} сек — оценка (~{est} сек) пройдена, дожимаю финальные кадры."
+    )
 
 
 async def get_video_duration(path: Path) -> float:
@@ -122,10 +162,10 @@ def _download_media_sync(url: str, mode: str, job_id: str) -> Path:
                 }
             ],
         }
-    elif mode in ("hd_doc", "hd_vid"):
+    elif mode == "hd_doc":
         ydl_opts = {
             **common_opts,
-            "format": "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080][ext=mp4]/best",
+            "format": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
             "merge_output_format": "mp4",
         }
     else:
@@ -159,6 +199,7 @@ async def run_ffmpeg_effect(
     input_path: Path,
     output_path: Path,
     effect: str,
+    duration: float,
     render_state: ActiveRender,
 ) -> None:
     if effect == "upscale_lite":
@@ -170,12 +211,10 @@ async def run_ffmpeg_effect(
             str(output_path),
         ]
     elif effect == "fps90":
-        duration = await get_video_duration(input_path)
         if duration > MAX_INTERPOLATE_SECONDS:
             raise RuntimeError(
                 f"90 FPS доступен для роликов до {MAX_INTERPOLATE_SECONDS} сек (сейчас {duration:.0f} сек)."
             )
-        # 90 FPS: облегчённый профиль (слабее и быстрее 120 FPS)
         vf = "minterpolate=fps=90:mi_mode=mci:mc_mode=obmc:me_mode=esa:vsbmc=0:scd=none"
         cmd = [
             "ffmpeg", "-y", "-i", str(input_path),
@@ -192,12 +231,10 @@ async def run_ffmpeg_effect(
             str(output_path),
         ]
     elif effect == "fps120":
-        duration = await get_video_duration(input_path)
         if duration > MAX_INTERPOLATE_SECONDS:
             raise RuntimeError(
                 f"120 FPS (HQ) доступен для роликов до {MAX_INTERPOLATE_SECONDS} сек (сейчас {duration:.0f} сек)."
             )
-        # 120 FPS: максимальное качество и высокий битрейт
         vf = (
             "minterpolate=fps=120:mi_mode=mci:mc_mode=aobmc:"
             "me_mode=bidir:vsbmc=1:scd=fdiff"
@@ -255,11 +292,8 @@ async def _heartbeat_status(
             await asyncio.wait_for(stop_event.wait(), timeout=20)
             break
         except asyncio.TimeoutError:
-            elapsed = int(time.monotonic() - render_state.started_at)
             try:
-                await status_msg.edit_text(
-                    f"⏳ Подождите, видео готовится ({render_state.label})... прошло {elapsed} сек."
-                )
+                await status_msg.edit_text(_format_eta_text(render_state))
             except Exception:
                 pass
 
@@ -285,28 +319,39 @@ async def process_fx_and_send(
     output_path = DOWNLOAD_DIR / f"fx_{effect}_{job_id}.mp4"
     should_delete_input = False
 
+    duration = await get_video_duration(input_path)
+    mult = ETA_MULTIPLIERS.get(effect, 10.0)
+    est_sec = max(10.0, duration * mult) if duration > 0 else 60.0
+
     render_state = ActiveRender(
         job_id=job_id,
         label=label,
         started_at=time.monotonic(),
+        estimated_total_sec=est_sec,
     )
     ACTIVE_RENDERS[user_id] = render_state
     stop_event = asyncio.Event()
     heartbeat_task = asyncio.create_task(_heartbeat_status(status_msg, render_state, stop_event))
 
     try:
-        logging.info("Render start user=%s job=%s effect=%s", user_id, job_id, effect)
-        await run_ffmpeg_effect(input_path, output_path, effect, render_state)
+        await status_msg.edit_text(_format_eta_text(render_state))
+        logging.info(
+            "Render start user=%s job=%s effect=%s dur=%.1fs est=%.0fs",
+            user_id, job_id, effect, duration, est_sec,
+        )
+        await run_ffmpeg_effect(input_path, output_path, effect, duration, render_state)
         size_mb = output_path.stat().st_size / (1024 * 1024)
-        if size_mb > 49:
+        if size_mb > MAX_FILE_SIZE_MB:
             await status_msg.edit_text(
-                f"{label} получился {size_mb:.1f} МБ — это больше лимита Telegram Bot API (~50 МБ)."
+                f"{label} получился {size_mb:.1f} МБ — это больше лимита ({MAX_FILE_SIZE_MB:.0f} МБ)."
             )
             return
 
+        doc = FSInputFile(str(output_path), filename=f"{effect}_{job_id}.mp4")
         await message.answer_document(
-            document=FSInputFile(str(output_path)),
-            caption=f"Готово: {label} ({size_mb:.1f} МБ).",
+            document=doc,
+            caption=f"Файл без сжатия: {label} ({size_mb:.1f} МБ).",
+            disable_content_type_detection=True,
         )
         await status_msg.delete()
         should_delete_input = True
@@ -337,8 +382,8 @@ async def process_fx_and_send(
 async def cmd_start(message: types.Message):
     await message.answer(
         "Скинь ссылку на **TikTok**, **Instagram** или **YouTube / Shorts**.\n"
-        "После скачивания доступны **Апскейл 4К**, **90 FPS** (быстрее и проще) "
-        "и **120 FPS HQ** (максимальное качество и высокий битрейт, файлом).",
+        "Видео отдаю **только файлом без сжатия**, а после доступны **Апскейл 4К**, "
+        "**90 FPS** и **120 FPS HQ**.",
         parse_mode="Markdown",
     )
 
@@ -350,10 +395,7 @@ async def handle_text(message: types.Message):
         user_id = message.from_user.id if message.from_user else 0
         active = ACTIVE_RENDERS.get(user_id)
         if active and (active.proc is None or active.proc.returncode is None):
-            elapsed = int(time.monotonic() - active.started_at)
-            await message.answer(
-                f"⏳ Подождите, видео готовится ({active.label}). Прошло {elapsed} сек — процесс ещё жив."
-            )
+            await message.answer(_format_eta_text(active))
             return
         await message.answer("Пришли корректную ссылку на TikTok, Instagram или YouTube.")
         return
@@ -362,16 +404,13 @@ async def handle_text(message: types.Message):
     PENDING_JOBS[job_id] = {"url": url, "user_id": message.from_user.id}
 
     kb = InlineKeyboardBuilder()
-    kb.button(text="▶️ Видео 720p", callback_data=f"dl:{job_id}:sd_vid")
-    kb.button(text="▶️ Видео 1080p", callback_data=f"dl:{job_id}:hd_vid")
-    kb.row()
     kb.button(text="📄 Файл 720p", callback_data=f"dl:{job_id}:sd_doc")
-    kb.button(text="📄 Файл 1080p", callback_data=f"dl:{job_id}:hd_doc")
+    kb.button(text="📄 Файл MAX", callback_data=f"dl:{job_id}:hd_doc")
     kb.row()
     kb.button(text="🎵 Аудио MP3 файлом", callback_data=f"dl:{job_id}:audio")
-    kb.adjust(2, 2, 1)
+    kb.adjust(2, 1)
 
-    await message.answer("Выбери формат скачивания:", reply_markup=kb.as_markup())
+    await message.answer("Выбери формат скачивания (только файл):", reply_markup=kb.as_markup())
 
 
 @dp.callback_query(F.data.startswith("dl:"))
@@ -383,30 +422,29 @@ async def on_download_choice(callback: types.CallbackQuery):
         return
 
     await callback.answer()
-    status_msg = await callback.message.edit_text("⏳ Скачиваю медиа...")
+    status_msg = await callback.message.edit_text("⏳ Скачиваю медиа файлом...")
 
     try:
         file_path = await asyncio.to_thread(_download_media_sync, job["url"], mode, job_id)
         size_mb = file_path.stat().st_size / (1024 * 1024)
 
-        if size_mb > 49:
+        if size_mb > MAX_FILE_SIZE_MB:
             file_path.unlink(missing_ok=True)
             await status_msg.edit_text(
-                f"Файл весит {size_mb:.1f} МБ — выше лимита Bot API (~50 МБ)."
+                f"Файл весит {size_mb:.1f} МБ — выше лимита ({MAX_FILE_SIZE_MB:.0f} МБ)."
             )
             return
 
-        caption = f"Готово ({size_mb:.1f} МБ)"
-        input_file = FSInputFile(str(file_path))
-
-        if mode in ("sd_vid", "hd_vid"):
-            await callback.message.answer_video(video=input_file, caption=caption)
-        else:
-            await callback.message.answer_document(document=input_file, caption=caption)
-
+        caption = f"Готово файлом ({size_mb:.1f} МБ)"
+        input_file = FSInputFile(str(file_path), filename=file_path.name)
+        await callback.message.answer_document(
+            document=input_file,
+            caption=caption,
+            disable_content_type_detection=True,
+        )
         await status_msg.delete()
 
-        if mode in ("sd_vid", "hd_vid", "sd_doc", "hd_doc"):
+        if mode in ("sd_doc", "hd_doc"):
             media_id = uuid.uuid4().hex[:10]
             PENDING_MEDIA[media_id] = file_path
 
@@ -427,7 +465,7 @@ async def on_download_choice(callback: types.CallbackQuery):
             kb.adjust(1, 2)
 
             await callback.message.answer(
-                "Дополнительная обработка (файл без сжатия):",
+                "Дополнительная обработка (строго файлом без сжатия):",
                 reply_markup=kb.as_markup(),
             )
         else:
