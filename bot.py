@@ -1,4 +1,5 @@
 import asyncio
+import html
 import json
 import logging
 import os
@@ -13,8 +14,10 @@ from pathlib import Path
 from typing import Literal
 
 from aiogram import Bot, Dispatcher, F, Router
+from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.client.telegram import TelegramAPIServer
+from aiogram.enums import ParseMode
 from aiogram.filters import Command, CommandStart
 from aiogram.types import (
     CallbackQuery,
@@ -35,6 +38,9 @@ logger = logging.getLogger("nomark-bot")
 router = Router()
 
 URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+YT_PROGRESS_RE = re.compile(
+    r"\[download\]\s+(\d+(?:\.\d+)?)%.*?ETA\s+(\d+:\d+(?::\d+)?)"
+)
 
 UPSCALE_4K_STARS = int(os.getenv("UPSCALE_4K_STARS", "15"))
 JOB_TTL_SECONDS = int(os.getenv("JOB_TTL_HOURS", "6")) * 3600
@@ -44,12 +50,17 @@ DEFAULT_ADMIN_ID = 6040416043
 _admin_raw = os.getenv("ADMIN_ID", "").strip()
 ADMIN_ID: int = int(_admin_raw) if _admin_raw.isdigit() else DEFAULT_ADMIN_ID
 
+ADMIN_CONTACT = os.getenv("ADMIN_CONTACT", "@sammmmooooo").strip()
+SUPPORT_LINE = f"По всем вопросам пишите мне: {html.escape(ADMIN_CONTACT)}"
+
 ENHANCE_TITLES: dict[str, str] = {
     "4k": "Апскейл 4K",
     "90": "90 FPS (HQ)",
     "120": "120 FPS (HQ)",
 }
 
+CLOCK_FRAMES = ("⏳", "⌛")
+TIMER_FRAMES = ("⏱", "⏲")
 JOB_LOCKS: dict[str, asyncio.Lock] = {}
 
 
@@ -57,9 +68,15 @@ JOB_LOCKS: dict[str, asyncio.Lock] = {}
 class ActiveProgress:
     label: str
     started_at: float
+    stage: str = "скачивание"
+    stage_started_at: float = 0.0
     duration_sec: float = 0.0
     processed_sec: float = 0.0
-    percent: float = 0.0
+    percent: float | None = None
+    eta_sec: int | None = None
+    smoothed_speed: float | None = None
+    attempt: int = 1
+    uploading: bool = False
     done: bool = False
 
 
@@ -229,15 +246,16 @@ def create_bot() -> Bot:
     if not token:
         raise RuntimeError("Не задан BOT_TOKEN в переменных окружения Railway.")
 
+    defaults = DefaultBotProperties(parse_mode=ParseMode.HTML)
     api_url = os.getenv("BOT_API_SERVER_URL", "").strip()
     if api_url:
         logger.info("Using local Bot API server: %s", api_url)
         server = TelegramAPIServer.from_base(api_url, is_local=True)
         session = AiohttpSession(api=server)
-        return Bot(token=token, session=session)
+        return Bot(token=token, session=session, default=defaults)
 
     logger.info("Using default Telegram Bot API server")
-    return Bot(token=token)
+    return Bot(token=token, default=defaults)
 
 
 def format_menu_kb(job_id: str) -> InlineKeyboardMarkup:
@@ -298,6 +316,147 @@ def enhance_choice_kb(effect: str, job_id: str) -> InlineKeyboardMarkup:
     )
 
 
+def get_clock_frame(started_at: float) -> str:
+    idx = int((time.monotonic() - started_at) // 1.0) % len(CLOCK_FRAMES)
+    return CLOCK_FRAMES[idx]
+
+
+def get_timer_frame(started_at: float) -> str:
+    idx = int((time.monotonic() - started_at) // 0.7) % len(TIMER_FRAMES)
+    return TIMER_FRAMES[idx]
+
+
+def build_animated_bar(percent: float | None, started_at: float, width: int = 8) -> str:
+    if percent is None:
+        pos = int((time.monotonic() - started_at) // 0.45) % width
+        cells = ["░"] * width
+        cells[pos] = "▓"
+        return "[" + "".join(cells) + "] --%"
+    clamped = max(0.0, min(100.0, percent))
+    filled = int((clamped / 100.0) * width)
+    if 0 < clamped < 100.0 and filled == 0:
+        filled = 1
+    marker = (
+        "▓"
+        if (time.monotonic() - started_at) % 1.0 < 0.5 and clamped < 100.0
+        else "█"
+    )
+    bar = (marker * filled) + ("░" * (width - filled))
+    return f"[{bar}] {clamped:.0f}%"
+
+
+def stage_emoji(task: ActiveProgress) -> str:
+    if task.uploading:
+        return "📤"
+    if "скач" in task.stage:
+        return "📥"
+    if "копир" in task.stage:
+        return "📦"
+    return "⚙️"
+
+
+def format_progress_reply(task: ActiveProgress) -> str:
+    clock = get_clock_frame(task.started_at)
+    timer = get_timer_frame(task.started_at)
+    ico = stage_emoji(task)
+    elapsed = int(time.monotonic() - task.started_at)
+    retry_note = f" · резерв {task.attempt}" if task.attempt > 1 else ""
+    label = html.escape(task.label)
+    stage = html.escape(task.stage)
+
+    if task.uploading:
+        bar = build_animated_bar(100.0, task.started_at)
+        return (
+            f"{clock} {ico} {label} (отправка в Telegram{retry_note})\n"
+            f"{bar} · {timer} прошло {elapsed} сек · остаток зависит от сети\n"
+            f"<i>{SUPPORT_LINE}</i>"
+        )
+
+    if task.percent is not None:
+        rem_pct = max(0.0, 100.0 - task.percent)
+        bar = build_animated_bar(task.percent, task.started_at)
+        if task.eta_sec is not None and task.percent < 100.0:
+            eta_part = f"осталось ~{rem_pct:.0f}% ({timer} ~{task.eta_sec} сек)"
+        elif task.percent >= 100.0:
+            eta_part = "рендер завершён"
+        else:
+            eta_part = f"осталось ~{rem_pct:.0f}% ({timer} расчёт...)"
+        return (
+            f"{clock} {ico} {label} ({stage}{retry_note})\n"
+            f"{bar} · прошло {elapsed} сек · {eta_part}\n"
+            f"<i>{SUPPORT_LINE}</i>"
+        )
+
+    bar = build_animated_bar(None, task.started_at)
+    return (
+        f"{clock} {ico} {label} ({stage}{retry_note})\n"
+        f"{bar} · {timer} прошло {elapsed} сек · без оценки остатка\n"
+        f"<i>{SUPPORT_LINE}</i>"
+    )
+
+
+def format_status_message(task: ActiveProgress) -> str:
+    clock = get_clock_frame(task.started_at)
+    timer = get_timer_frame(task.started_at)
+    ico = stage_emoji(task)
+    elapsed = int(time.monotonic() - task.started_at)
+    retry_note = f" · резерв {task.attempt}" if task.attempt > 1 else ""
+    label = html.escape(task.label)
+    stage = html.escape(task.stage)
+
+    if task.uploading:
+        return (
+            f"{clock} {ico} {label}\n"
+            f"Этап: отправка в Telegram{retry_note} · {timer} {elapsed} сек\n"
+            f"<i>{SUPPORT_LINE}</i>"
+        )
+
+    bar = build_animated_bar(task.percent, task.started_at)
+    eta_txt = (
+        f" · {timer} ~{task.eta_sec} сек"
+        if (task.eta_sec is not None and (task.percent or 0.0) < 100.0)
+        else ""
+    )
+    return (
+        f"{clock} {ico} {label} ({stage}{retry_note})\n"
+        f"{bar} · {elapsed} сек{eta_txt}\n"
+        f"<i>{SUPPORT_LINE}</i>"
+    )
+
+
+async def animate_status_message(
+    status: Message,
+    progress: ActiveProgress,
+    interval: float = 1.6,
+) -> None:
+    last_text = ""
+    while not progress.done:
+        await asyncio.sleep(interval)
+        if progress.done:
+            break
+        text = format_status_message(progress)
+        if text == last_text:
+            continue
+        last_text = text
+        try:
+            await status.edit_text(text)
+        except Exception:
+            pass
+
+
+def parse_eta_to_sec(eta_str: str) -> int | None:
+    parts = eta_str.split(":")
+    try:
+        nums = [int(p) for p in parts]
+    except ValueError:
+        return None
+    if len(nums) == 2:
+        return nums[0] * 60 + nums[1]
+    if len(nums) == 3:
+        return nums[0] * 3600 + nums[1] * 60 + nums[2]
+    return None
+
+
 async def run_cmd(*args: str) -> tuple[int, str, str]:
     proc = await asyncio.create_subprocess_exec(
         *args,
@@ -327,6 +486,27 @@ async def probe_duration(path: Path) -> float:
     return 0.0
 
 
+async def probe_video_info(path: Path) -> tuple[str, int]:
+    code, out, _ = await run_cmd(
+        "ffprobe",
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        "stream=codec_name,height",
+        "-of",
+        "csv=p=0",
+        str(path),
+    )
+    if code == 0 and out.strip():
+        parts = out.strip().split(",")
+        codec = parts[0].strip() if parts else ""
+        height = int(parts[1]) if len(parts) > 1 and parts[1].strip().isdigit() else 0
+        return codec, height
+    return "", 0
+
+
 async def ensure_job_ready(job: JobRecord, progress: ActiveProgress | None = None) -> JobRecord:
     job.work_dir.mkdir(parents=True, exist_ok=True)
     async with get_job_lock(job.job_id):
@@ -334,22 +514,54 @@ async def ensure_job_ready(job: JobRecord, progress: ActiveProgress | None = Non
             return job
 
         if progress:
-            progress.label = f"{progress.label} · скачивание"
+            progress.stage = "скачивание"
+            progress.stage_started_at = time.monotonic()
+            progress.percent = None
+            progress.eta_sec = None
+            progress.smoothed_speed = None
 
         out_template = str(job.work_dir / "source.%(ext)s")
-        code, _, err = await run_cmd(
+        proc = await asyncio.create_subprocess_exec(
             "yt-dlp",
             "--no-playlist",
+            "--newline",
             "-f",
-            "bv*+ba/b",
+            "bv*[vcodec^=avc1]+ba/bv*+ba/b",
             "--merge-output-format",
             "mp4",
             "-o",
             out_template,
             job.url,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
         )
+
+        err_chunks: list[str] = []
+
+        async def read_stderr() -> None:
+            assert proc.stderr is not None
+            while True:
+                line = await proc.stderr.readline()
+                if not line:
+                    break
+                err_chunks.append(line.decode(errors="ignore"))
+
+        stderr_task = asyncio.create_task(read_stderr())
+        assert proc.stdout is not None
+        while True:
+            line = await proc.stdout.readline()
+            if not line:
+                break
+            text = line.decode(errors="ignore").strip()
+            m = YT_PROGRESS_RE.search(text)
+            if m and progress:
+                progress.percent = min(99.0, float(m.group(1)))
+                progress.eta_sec = parse_eta_to_sec(m.group(2))
+
+        await stderr_task
+        code = await proc.wait()
         if code != 0:
-            raise RuntimeError(f"Ошибка yt-dlp: {err[-400:]}")
+            raise RuntimeError(f"Ошибка yt-dlp: {''.join(err_chunks)[-400:]}")
 
         matches = list(job.work_dir.glob("source.*"))
         if not matches:
@@ -362,7 +574,18 @@ async def ensure_job_ready(job: JobRecord, progress: ActiveProgress | None = Non
 async def run_ffmpeg_with_progress(
     args: list[str],
     progress: ActiveProgress | None = None,
+    attempt: int = 1,
 ) -> tuple[int, str]:
+    if progress:
+        progress.stage = "обработка"
+        progress.stage_started_at = time.monotonic()
+        progress.attempt = attempt
+        progress.processed_sec = 0.0
+        progress.eta_sec = None
+        if attempt == 1:
+            progress.percent = None
+            progress.smoothed_speed = None
+
     proc = await asyncio.create_subprocess_exec(
         *args,
         stdout=asyncio.subprocess.PIPE,
@@ -379,8 +602,10 @@ async def run_ffmpeg_with_progress(
             err_chunks.append(line.decode(errors="ignore"))
 
     stderr_task = asyncio.create_task(read_stderr())
-
     assert proc.stdout is not None
+    last_sec = 0.0
+    last_ts = time.monotonic()
+
     while True:
         line = await proc.stdout.readline()
         if not line:
@@ -390,11 +615,34 @@ async def run_ffmpeg_with_progress(
             val = text.split("=", 1)[1]
             if val.isdigit():
                 sec = int(val) / 1_000_000.0
+                now = time.monotonic()
+                dt = max(0.05, now - last_ts)
+                dsec = max(0.0, sec - last_sec)
+                inst_speed = dsec / dt
+                if inst_speed > 0.01:
+                    if progress.smoothed_speed is None:
+                        progress.smoothed_speed = inst_speed
+                    else:
+                        progress.smoothed_speed = (
+                            0.75 * progress.smoothed_speed + 0.25 * inst_speed
+                        )
+                last_sec = sec
+                last_ts = now
                 progress.processed_sec = sec
-                if progress.duration_sec > 0:
-                    progress.percent = min(99.0, (sec / progress.duration_sec) * 100.0)
+
+                if progress.duration_sec > 0 and sec > 0:
+                    pct = min(99.0, (sec / progress.duration_sec) * 100.0)
+                    if progress.percent is None or pct >= progress.percent:
+                        progress.percent = pct
+                    if (
+                        progress.smoothed_speed
+                        and (now - progress.stage_started_at) >= 2.0
+                    ):
+                        rem_video = max(0.0, progress.duration_sec - sec)
+                        progress.eta_sec = int(rem_video / progress.smoothed_speed)
         elif text == "progress=end" and progress:
             progress.percent = 100.0
+            progress.eta_sec = 0
 
     await stderr_task
     rc = await proc.wait()
@@ -431,7 +679,11 @@ async def run_ffmpeg_safe(
         ]
     )
 
-    rate_args = ["-b:v", bitrate, "-maxrate", bitrate, "-bufsize", bitrate] if bitrate else ["-crf", crf]
+    rate_args = (
+        ["-b:v", bitrate, "-maxrate", bitrate, "-bufsize", bitrate]
+        if bitrate
+        else ["-crf", crf]
+    )
 
     cmd1 = [
         "ffmpeg",
@@ -462,11 +714,10 @@ async def run_ffmpeg_safe(
         "1024",
         str(dst),
     ]
-    code, err = await run_ffmpeg_with_progress(cmd1, progress)
+    code, err = await run_ffmpeg_with_progress(cmd1, progress, attempt=1)
     if code == 0:
         return
 
-    # Фолбэк 1: нормализуем звук 48 кГц стерео, сохраняя качество
     fallback_vf = "scale=trunc(iw/2)*2:trunc(ih/2)*2"
     cmd2 = [
         "ffmpeg",
@@ -504,11 +755,10 @@ async def run_ffmpeg_safe(
         "+faststart",
         str(dst),
     ]
-    code2, err2 = await run_ffmpeg_with_progress(cmd2, progress)
+    code2, err2 = await run_ffmpeg_with_progress(cmd2, progress, attempt=2)
     if code2 == 0:
         return
 
-    # Фолбэк 2: без аудиодорожки, если звук повреждён
     cmd3 = [
         "ffmpeg",
         "-y",
@@ -536,7 +786,7 @@ async def run_ffmpeg_safe(
         "+faststart",
         str(dst),
     ]
-    code3, err3 = await run_ffmpeg_with_progress(cmd3, progress)
+    code3, err3 = await run_ffmpeg_with_progress(cmd3, progress, attempt=3)
     if code3 != 0:
         raise RuntimeError(f"{err[-250:] or err2[-250:] or err3[-250:]}")
 
@@ -554,32 +804,47 @@ async def render_video_resolution(
     if dst.exists():
         return dst
 
+    codec, src_height = await probe_video_info(job.source_path)
+    if codec == "h264" and 0 < src_height <= height:
+        if progress:
+            progress.stage = "копирование потока"
+            progress.stage_started_at = time.monotonic()
+            progress.percent = None
+            progress.eta_sec = None
+        code, _, _ = await run_cmd(
+            "ffmpeg",
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            str(job.source_path),
+            "-c:v",
+            "copy",
+            "-c:a",
+            "copy",
+            "-movflags",
+            "+faststart",
+            str(dst),
+        )
+        if code == 0 and dst.exists():
+            if progress:
+                progress.percent = 100.0
+                progress.eta_sec = None
+            return dst
+
     vf = (
         f"scale=-2:{height}:force_original_aspect_ratio=decrease:flags=lanczos,"
         "crop=trunc(iw/2)*2:trunc(ih/2)*2"
     )
-    # Для 1080p файлом держим высокий битрейт/качество как раньше
-    if height == 1080 and as_file:
-        bitrate = "8M"
-        crf = "16"
-        preset = "slow"
-    elif height == 1080:
-        bitrate = None
-        crf = "18"
-        preset = "fast"
-    else:
-        bitrate = None
-        crf = "20"
-        preset = "fast"
-
     try:
         await run_ffmpeg_safe(
             job.source_path,
             dst,
             vf=vf,
-            preset=preset,
-            crf=crf,
-            bitrate=bitrate,
+            preset="veryfast",
+            crf="18",
+            bitrate=None,
             progress=progress,
         )
     except Exception as exc:
@@ -587,7 +852,9 @@ async def render_video_resolution(
     return dst
 
 
-async def render_audio_mp3(job: JobRecord, progress: ActiveProgress | None = None) -> Path:
+async def render_audio_mp3(
+    job: JobRecord, progress: ActiveProgress | None = None
+) -> Path:
     job = await ensure_job_ready(job, progress)
     assert job.source_path is not None
     dst = job.work_dir / "audio.mp3"
@@ -621,7 +888,7 @@ async def render_audio_mp3(job: JobRecord, progress: ActiveProgress | None = Non
         "320k",
         str(dst),
     ]
-    code, err = await run_ffmpeg_with_progress(cmd, progress)
+    code, err = await run_ffmpeg_with_progress(cmd, progress, attempt=1)
     if code != 0:
         raise RuntimeError(f"Ошибка ffmpeg (mp3): {err[-400:]}")
     return dst
@@ -675,6 +942,7 @@ async def send_media_safe(
     mode: Literal["video", "document", "audio"],
     caption: str | None = None,
     reply_markup: InlineKeyboardMarkup | None = None,
+    progress: ActiveProgress | None = None,
 ) -> None:
     size = file_path.stat().st_size
     max_bytes = get_max_file_bytes()
@@ -682,9 +950,14 @@ async def send_media_safe(
         size_mb = size / (1024 * 1024)
         limit_mb = max_bytes / (1024 * 1024)
         await message.answer(
-            f"Файл слишком большой ({size_mb:.1f} МБ), текущий лимит {limit_mb:.0f} МБ."
+            f"Файл слишком большой ({size_mb:.1f} МБ), текущий лимит {limit_mb:.0f} МБ.\n"
+            f"<i>{SUPPORT_LINE}</i>"
         )
         return
+
+    if progress:
+        progress.uploading = True
+        progress.eta_sec = None
 
     media = FSInputFile(file_path)
     if mode == "document":
@@ -705,17 +978,6 @@ async def send_media_safe(
         )
 
 
-def format_progress_reply(task: ActiveProgress) -> str:
-    elapsed = int(time.monotonic() - task.started_at)
-    base = f"⏳ Подождите, видео готовится ({task.label}). Прошло {elapsed} сек — процесс ещё жив."
-    if task.duration_sec > 0 and task.percent > 0:
-        pct = task.percent
-        rem_pct = max(0.0, 100.0 - pct)
-        eta_sec = int(elapsed * (rem_pct / max(pct, 0.1)))
-        return f"{base} Готово ~{pct:.0f}%, осталось ~{rem_pct:.0f}% (~{eta_sec} сек)."
-    return f"{base} Процент пока уточняется (идёт анализ потока)."
-
-
 async def execute_enhance_and_send(
     message: Message,
     job: JobRecord,
@@ -728,7 +990,8 @@ async def execute_enhance_and_send(
     prog = ActiveProgress(label=title, started_at=time.monotonic())
     ACTIVE_TASKS[(chat_id, task_id)] = prog
 
-    status = await message.answer(f"Обрабатываю {title}, подожди...")
+    status = await message.answer(format_status_message(prog))
+    anim_task = asyncio.create_task(animate_status_message(status, prog))
     try:
         output_path = await render_enhance(job, effect, progress=prog)
         size_mb = output_path.stat().st_size / (1024 * 1024)
@@ -737,14 +1000,23 @@ async def execute_enhance_and_send(
             message,
             output_path,
             mode,
-            caption=f"Готово: {title} ({label}, {size_mb:.1f} МБ)",
+            caption=(
+                f"Готово: {title} ({label}, {size_mb:.1f} МБ)\n"
+                f"По всем вопросам пишите мне: {ADMIN_CONTACT}"
+            ),
+            progress=prog,
         )
     except Exception as exc:
         logger.exception("Enhance failed")
-        await status.edit_text(f"Ошибка при обработке {title}: {exc}")
+        await status.edit_text(
+            f"Ошибка при обработке {html.escape(title)}: {html.escape(str(exc))}\n"
+            f"<i>{SUPPORT_LINE}</i>"
+        )
         return
     finally:
         prog.done = True
+        anim_task.cancel()
+        await asyncio.gather(anim_task, return_exceptions=True)
         ACTIVE_TASKS.pop((chat_id, task_id), None)
 
     await status.delete()
@@ -755,7 +1027,10 @@ async def cmd_start(message: Message) -> None:
     await message.answer(
         "Скинь ссылку на TikTok, Instagram или YouTube / Shorts.\n"
         f"После скачивания можно выбрать Апскейл 4K ({UPSCALE_4K_STARS} ⭐) "
-        "или отдельную обработку плавности 90 / 120 FPS."
+        "или отдельную обработку плавности 90 / 120 FPS.\n"
+        f"<i>Совет: «Видео» — предпросмотр в плеере, «Файл» — оригинал без сжатия, "
+        "«Аудио MP3» — только звук.</i>\n"
+        f"<i>{SUPPORT_LINE}</i>"
     )
 
 
@@ -765,7 +1040,10 @@ async def cmd_refund(message: Message, bot: Bot) -> None:
         return
     parts = (message.text or "").split()
     if len(parts) != 3 or not parts[1].isdigit():
-        await message.answer("Использование: /refund <user_id> <telegram_payment_charge_id>")
+        await message.answer(
+            "Использование: /refund &lt;user_id&gt; &lt;telegram_payment_charge_id&gt;\n"
+            f"<i>{SUPPORT_LINE}</i>"
+        )
         return
     user_id = int(parts[1])
     charge_id = parts[2].strip()
@@ -777,7 +1055,7 @@ async def cmd_refund(message: Message, bot: Bot) -> None:
         await STORAGE.mark_refunded(charge_id)
         await message.answer("Возврат звёзд выполнен.")
     else:
-        await message.answer("Не удалось выполнить возврат.")
+        await message.answer(f"Не удалось выполнить возврат.\n<i>{SUPPORT_LINE}</i>")
 
 
 @router.message(F.text)
@@ -786,11 +1064,16 @@ async def handle_text_or_link(message: Message) -> None:
     match = URL_RE.search(text)
     if not match:
         chat_id = message.chat.id
-        active = [t for (cid, _), t in ACTIVE_TASKS.items() if cid == chat_id and not t.done]
+        active = [
+            t for (cid, _), t in ACTIVE_TASKS.items() if cid == chat_id and not t.done
+        ]
         if active:
-            await message.answer("\n".join(format_progress_reply(t) for t in active))
+            await message.answer("\n\n".join(format_progress_reply(t) for t in active))
             return
-        await message.answer("Пришли корректную ссылку на TikTok, Instagram или YouTube.")
+        await message.answer(
+            "Пришли корректную ссылку на TikTok, Instagram или YouTube.\n"
+            f"<i>{SUPPORT_LINE}</i>"
+        )
         return
 
     user_id = message.from_user.id if message.from_user else 0
@@ -808,7 +1091,10 @@ async def handle_text_or_link(message: Message) -> None:
     await STORAGE.save_job(job)
 
     await message.answer(
-        "Выбери формат скачивания:",
+        "Выбери формат скачивания:\n"
+        "<i>Совет: «Видео» — в плеере; «Файл» — без сжатия (быстрый копипаст, если подходит); "
+        "«MP3» — только дорожка.</i>\n"
+        f"<i>{SUPPORT_LINE}</i>",
         reply_markup=format_menu_kb(job_id),
     )
 
@@ -830,55 +1116,69 @@ async def on_download_format(callback: CallbackQuery) -> None:
         "doc1080": "Файл 1080p",
         "mp3": "Аудио MP3",
     }
-    prog = ActiveProgress(label=labels.get(fmt, fmt), started_at=time.monotonic())
+    title = labels.get(fmt, fmt)
+    prog = ActiveProgress(label=title, started_at=time.monotonic())
     ACTIVE_TASKS[(chat_id, task_id)] = prog
 
     await callback.answer()
-    status = await callback.message.answer("Готовлю файл...")
+    status = await callback.message.answer(format_status_message(prog))
+    anim_task = asyncio.create_task(animate_status_message(status, prog))
+
+    upsell_hint = (
+        "Дополнительная обработка (файл без сжатия):\n"
+        "<i>Совет: 4K — выше разрешение; 90/120 FPS — плавность (рендер дольше).</i>\n"
+        f"<i>{SUPPORT_LINE}</i>"
+    )
 
     try:
         if fmt == "vid720":
             path = await render_video_resolution(job, 720, as_file=False, progress=prog)
             mb = path.stat().st_size / (1024 * 1024)
-            await send_media_safe(callback.message, path, "video", caption=f"Готово ({mb:.1f} МБ)")
-            await callback.message.answer(
-                "Дополнительная обработка (файл без сжатия):",
-                reply_markup=upsells_kb(job_id),
+            await send_media_safe(
+                callback.message, path, "video", caption=f"Готово ({mb:.1f} МБ)", progress=prog
             )
+            await callback.message.answer(upsell_hint, reply_markup=upsells_kb(job_id))
         elif fmt == "vid1080":
             path = await render_video_resolution(job, 1080, as_file=False, progress=prog)
             mb = path.stat().st_size / (1024 * 1024)
-            await send_media_safe(callback.message, path, "video", caption=f"Готово ({mb:.1f} МБ)")
-            await callback.message.answer(
-                "Дополнительная обработка (файл без сжатия):",
-                reply_markup=upsells_kb(job_id),
+            await send_media_safe(
+                callback.message, path, "video", caption=f"Готово ({mb:.1f} МБ)", progress=prog
             )
+            await callback.message.answer(upsell_hint, reply_markup=upsells_kb(job_id))
         elif fmt == "doc720":
             path = await render_video_resolution(job, 720, as_file=True, progress=prog)
             mb = path.stat().st_size / (1024 * 1024)
-            await send_media_safe(callback.message, path, "document", caption=f"Готово ({mb:.1f} МБ)")
-            await callback.message.answer(
-                "Дополнительная обработка (файл без сжатия):",
-                reply_markup=upsells_kb(job_id),
+            await send_media_safe(
+                callback.message, path, "document", caption=f"Готово ({mb:.1f} МБ)", progress=prog
             )
+            await callback.message.answer(upsell_hint, reply_markup=upsells_kb(job_id))
         elif fmt == "doc1080":
             path = await render_video_resolution(job, 1080, as_file=True, progress=prog)
             mb = path.stat().st_size / (1024 * 1024)
-            await send_media_safe(callback.message, path, "document", caption=f"Готово ({mb:.1f} МБ)")
-            await callback.message.answer(
-                "Дополнительная обработка (файл без сжатия):",
-                reply_markup=upsells_kb(job_id),
+            await send_media_safe(
+                callback.message, path, "document", caption=f"Готово ({mb:.1f} МБ)", progress=prog
             )
+            await callback.message.answer(upsell_hint, reply_markup=upsells_kb(job_id))
         elif fmt == "mp3":
             path = await render_audio_mp3(job, progress=prog)
             mb = path.stat().st_size / (1024 * 1024)
-            await send_media_safe(callback.message, path, "audio", caption=f"Аудио MP3 ({mb:.1f} МБ)")
+            await send_media_safe(
+                callback.message,
+                path,
+                "audio",
+                caption=f"Аудио MP3 ({mb:.1f} МБ)\nПо всем вопросам пишите мне: {ADMIN_CONTACT}",
+                progress=prog,
+            )
     except Exception as exc:
         logger.exception("Download failed")
-        await status.edit_text(f"Ошибка при обработке: {exc}")
+        await status.edit_text(
+            f"Ошибка при обработке: {html.escape(str(exc))}\n<i>{SUPPORT_LINE}</i>"
+        )
         return
     finally:
         prog.done = True
+        anim_task.cancel()
+        await asyncio.gather(anim_task, return_exceptions=True)
         ACTIVE_TASKS.pop((chat_id, task_id), None)
 
     await status.delete()
@@ -895,7 +1195,9 @@ async def on_enhance_menu(callback: CallbackQuery) -> None:
     title = ENHANCE_TITLES.get(effect, effect)
     await callback.answer()
     await callback.message.answer(
-        f"Как отправить результат ({title})?",
+        f"Как отправить результат ({html.escape(title)})?\n"
+        "<i>Совет: «Файл» — без сжатия в чате; «Как через галерею» — с превью видео.</i>\n"
+        f"<i>{SUPPORT_LINE}</i>",
         reply_markup=enhance_choice_kb(effect, job_id),
     )
 
@@ -928,7 +1230,11 @@ async def on_enhance_send(callback: CallbackQuery, bot: Bot) -> None:
         await bot.send_invoice(
             chat_id=callback.message.chat.id,
             title="Апскейл 4K",
-            description=f"Обработка видео в 4K ({'файл' if mode == 'document' else 'как через галерею'}).",
+            description=(
+                f"Обработка видео в 4K "
+                f"({'файл' if mode == 'document' else 'как через галерею'}). "
+                f"По всем вопросам пишите мне: {ADMIN_CONTACT}"
+            ),
             payload=payload,
             provider_token="",
             currency="XTR",
@@ -971,7 +1277,9 @@ async def on_successful_payment(message: Message) -> None:
     try:
         data = json.loads(payment.invoice_payload)
     except Exception:
-        await message.answer("Оплата прошла, но не удалось прочитать данные заказа.")
+        await message.answer(
+            f"Оплата прошла, но не удалось прочитать данные заказа.\n<i>{SUPPORT_LINE}</i>"
+        )
         return
 
     effect = data.get("effect")
@@ -981,7 +1289,9 @@ async def on_successful_payment(message: Message) -> None:
     user_id = message.from_user.id if message.from_user else 0
 
     if effect != "4k" or mode not in ("document", "video") or not job_id or not url:
-        await message.answer("Оплата получена, но данные задачи неполные.")
+        await message.answer(
+            f"Оплата получена, но данные задачи неполные.\n<i>{SUPPORT_LINE}</i>"
+        )
         return
 
     is_new = await STORAGE.record_payment_if_new(
