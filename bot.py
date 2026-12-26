@@ -1133,8 +1133,8 @@ async def render_audio_mp3(
     if progress and progress.duration_sec <= 0:
         progress.duration_sec = await probe_duration(job.source_path)
 
-    # Попытка 1: подменяем channel_layout на входе до SWR/фильтров
-    cmd_override = [
+    # Попытка 1: отключаем авто-определение кривого channel_layout на входе
+    cmd1 = [
         "ffmpeg",
         "-y",
         "-hide_banner",
@@ -1143,8 +1143,8 @@ async def render_audio_mp3(
         "-progress",
         "pipe:1",
         "-nostats",
-        "-channel_layout",
-        "stereo",
+        "-guess_layout_max",
+        "0",
         "-i",
         str(job.source_path),
         "-vn",
@@ -1160,76 +1160,43 @@ async def render_audio_mp3(
         "320k",
         str(dst),
     ]
-    code, err = await run_ffmpeg_with_progress(cmd_override, progress, attempt=1)
+    code, err = await run_ffmpeg_with_progress(cmd1, progress, attempt=1)
     if code == 0 and dst.exists():
         return dst
 
-    # Попытка 2: выгружаем сырой PCM без заголовков, чтобы обойти SWR, затем жмём в MP3
-    raw_path = job.work_dir / "audio_raw.pcm"
-    cmd_raw = [
-        "ffmpeg",
-        "-y",
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-i",
-        str(job.source_path),
-        "-vn",
+    # Попытка 2: скачиваем чистую аудиодорожку напрямую через yt-dlp
+    cookies_file = os.getenv("YTDLP_COOKIES_FILE", "").strip()
+    audio_tpl = str(job.work_dir / "audio_direct.%(ext)s")
+    yt_cmd = [
+        "yt-dlp",
+        "--no-playlist",
+        "--remote-components",
+        "ejs:github",
+        "--js-runtimes",
+        "node",
         "-f",
-        "f32le",
-        "-acodec",
-        "pcm_f32le",
-        str(raw_path),
+        "ba[ext=m4a]/ba[acodec!=none]/ba",
+        "-x",
+        "--audio-format",
+        "mp3",
+        "--audio-quality",
+        "0",
+        "-o",
+        audio_tpl,
     ]
-    code_raw, _, err_raw = await run_cmd(
-        *cmd_raw, task_key=progress.task_key if progress else None
+    if cookies_file and Path(cookies_file).exists():
+        yt_cmd += ["--cookies", cookies_file]
+    yt_cmd.append(job.url)
+
+    code_yt, _, err_yt = await run_cmd(
+        *yt_cmd, task_key=progress.task_key if progress else None
     )
-    if code_raw == 0 and raw_path.exists() and raw_path.stat().st_size > 0:
-        code_sr, out_sr, _ = await run_cmd(
-            "ffprobe",
-            "-v",
-            "error",
-            "-select_streams",
-            "a:0",
-            "-show_entries",
-            "stream=sample_rate",
-            "-of",
-            "default=noprint_wrappers=1:nokey=1",
-            str(job.source_path),
-            task_key=progress.task_key if progress else None,
-        )
-        sr = out_sr.strip() if (code_sr == 0 and out_sr.strip().isdigit()) else "48000"
+    direct_mp3 = list(job.work_dir.glob("audio_direct.mp3"))
+    if code_yt == 0 and direct_mp3:
+        direct_mp3[0].replace(dst)
+        return dst
 
-        cmd_mp3 = [
-            "ffmpeg",
-            "-y",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-progress",
-            "pipe:1",
-            "-nostats",
-            "-f",
-            "f32le",
-            "-ar",
-            sr,
-            "-ac",
-            "2",
-            "-i",
-            str(raw_path),
-            "-c:a",
-            "libmp3lame",
-            "-b:a",
-            "320k",
-            str(dst),
-        ]
-        code, err = await run_ffmpeg_with_progress(cmd_mp3, progress, attempt=2)
-        raw_path.unlink(missing_ok=True)
-        if code == 0 and dst.exists():
-            return dst
-
-    raw_path.unlink(missing_ok=True)
-    raise RuntimeError(f"Ошибка ffmpeg (mp3): {(err or err_raw)[-400:]}")
+    raise RuntimeError(f"Ошибка ffmpeg (mp3): {(err or err_yt)[-400:]}")
 
 
 async def render_enhance(
