@@ -54,7 +54,10 @@ PINIMG_RE = re.compile(r"https://i\.pinimg\.com/[^\s\"'<>\\]+", re.IGNORECASE)
 
 UPSCALE_4K_STARS = int(os.getenv("UPSCALE_4K_STARS", "15"))
 ENHANCE_120_STARS = int(os.getenv("ENHANCE_120_STARS", "35"))
-PAID_EFFECTS = ("4k", "120")
+AUDIO_PRO_STARS = int(os.getenv("AUDIO_PRO_STARS", "10"))
+WATERMARK_PRO_STARS = int(os.getenv("WATERMARK_PRO_STARS", "20"))
+
+PAID_EFFECTS = ("4k", "120", "mp3_pro", "wm_pro")
 JOB_TTL_SECONDS = int(os.getenv("JOB_TTL_HOURS", "6")) * 3600
 DB_PATH = Path(os.getenv("DB_PATH", "/tmp/nomark_bot.db"))
 
@@ -74,24 +77,29 @@ LIVE_NOTIFY_ADMIN = os.getenv("LIVE_NOTIFY_ADMIN", "0").strip().lower() in (
 
 ADMIN_CONTACT = os.getenv("ADMIN_CONTACT", "").strip()
 SUPPORT_LINE = (
-    f"По всем вопросам пишите мне: {html.escape(ADMIN_CONTACT)}"
+    f"Если что-то пошло не так — стучись сюда: {html.escape(ADMIN_CONTACT)}"
     if ADMIN_CONTACT
-    else "По всем вопросам пишите в поддержку."
+    else "Если что-то пошло не так — пиши в саппорт."
 )
 
 ENHANCE_TITLES: dict[str, str] = {
-    "4k": "Апскейл 4K (эко)",
-    "90": "90 FPS (эко)",
-    "120": "120 FPS (PRO)",
+    "4k": "4K эко",
+    "90": "90 FPS эко",
+    "120": "120 FPS PRO",
+    "mp3_pro": "Аудио 320k + громкость",
+    "wm_pro": "Свой тег / рамка",
 }
 
-CLOCK_FRAMES = ("⏳", "⌛")
-TIMER_FRAMES = ("⏱", "⏲")
+CLOCK_FRAMES = ("🪩", "🌀")
+TIMER_FRAMES = ("⚡", "🔥")
 JOB_LOCKS: dict[str, asyncio.Lock] = {}
 ENHANCE_SEMAPHORE = asyncio.Semaphore(1)
 
 CANCELLED_TASKS: set[tuple[int, str]] = set()
 ACTIVE_PROCS: dict[tuple[int, str], set[asyncio.subprocess.Process]] = {}
+
+PENDING_WATERMARK: dict[int, tuple[str, float]] = {}
+PENDING_TTL_SEC = 600.0
 
 SEEN_UPDATES: dict[str, float] = {}
 SEEN_TTL_SEC = 120.0
@@ -106,6 +114,10 @@ def effect_price_stars(effect: str) -> int:
         return UPSCALE_4K_STARS
     if effect == "120":
         return ENHANCE_120_STARS
+    if effect == "mp3_pro":
+        return AUDIO_PRO_STARS
+    if effect == "wm_pro":
+        return WATERMARK_PRO_STARS
     return 0
 
 
@@ -165,6 +177,16 @@ def format_user_tag(user: User | None) -> str:
     return " · ".join(parts)
 
 
+def escape_drawtext(text: str) -> str:
+    cleaned = " ".join(text.strip().split())[:42]
+    return (
+        cleaned.replace("\\", "\\\\")
+        .replace(":", "\\:")
+        .replace("'", "\\'")
+        .replace("%", "\\%")
+    )
+
+
 class DeduplicateUpdatesMiddleware(BaseMiddleware):
     async def __call__(self, handler, event: TelegramObject, data: dict):
         key: str | None = None
@@ -190,7 +212,7 @@ class ActiveProgress:
     label: str
     started_at: float
     task_key: tuple[int, str] | None = None
-    stage: str = "скачивание"
+    stage: str = "тяну с сервера"
     stage_started_at: float = 0.0
     duration_sec: float = 0.0
     processed_sec: float = 0.0
@@ -484,7 +506,6 @@ def prepare_cookies_file() -> str | None:
             cookies_file.parent.mkdir(parents=True, exist_ok=True)
             cookies_file.write_bytes(raw)
             os.environ["YTDLP_COOKIES_FILE"] = str(cookies_file)
-            logger.info("Loaded yt-dlp cookies from YTDLP_COOKIES_B64 -> %s", cookies_file)
             return str(cookies_file)
         except Exception:
             logger.exception("Failed to decode YTDLP_COOKIES_B64")
@@ -494,11 +515,9 @@ def prepare_cookies_file() -> str | None:
         normalized = cookies_txt.replace("\r\n", "\n")
         cookies_file.write_text(normalized, encoding="utf-8")
         os.environ["YTDLP_COOKIES_FILE"] = str(cookies_file)
-        logger.info("Loaded yt-dlp cookies from YTDLP_COOKIES_TEXT -> %s", cookies_file)
         return str(cookies_file)
 
     if cookies_file.exists():
-        logger.info("Using existing yt-dlp cookies file: %s", cookies_file)
         return str(cookies_file)
 
     return None
@@ -529,24 +548,17 @@ def create_bot() -> Bot:
     defaults = DefaultBotProperties(parse_mode=ParseMode.HTML)
     api_url = os.getenv("BOT_API_SERVER_URL", "").strip()
     if api_url:
-        logger.info("Using local Bot API server: %s", api_url)
         server = TelegramAPIServer.from_base(api_url, is_local=True)
         session = AiohttpSession(api=server)
         return Bot(token=token, session=session, default=defaults)
 
-    logger.info("Using default Telegram Bot API server")
     return Bot(token=token, default=defaults)
 
 
 def stop_task_kb(task_id: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [
-                InlineKeyboardButton(
-                    text="⏹ Остановить",
-                    callback_data=f"stop:{task_id}",
-                )
-            ]
+            [InlineKeyboardButton(text="🛑 Стоп", callback_data=f"stop:{task_id}")]
         ]
     )
 
@@ -555,15 +567,19 @@ def format_menu_kb(job_id: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(text="▶ Видео 720p", callback_data=f"dl:vid720:{job_id}"),
-                InlineKeyboardButton(text="▶ Видео 1080p", callback_data=f"dl:vid1080:{job_id}"),
+                InlineKeyboardButton(text="🎞️ 720p", callback_data=f"dl:vid720:{job_id}"),
+                InlineKeyboardButton(text="🍿 1080p", callback_data=f"dl:vid1080:{job_id}"),
             ],
             [
-                InlineKeyboardButton(text="📄 Файл 720p", callback_data=f"dl:doc720:{job_id}"),
-                InlineKeyboardButton(text="📄 Файл 1080p", callback_data=f"dl:doc1080:{job_id}"),
+                InlineKeyboardButton(text="📦 Raw 720p", callback_data=f"dl:doc720:{job_id}"),
+                InlineKeyboardButton(text="💎 Raw 1080p", callback_data=f"dl:doc1080:{job_id}"),
             ],
             [
-                InlineKeyboardButton(text="🎵 Аудио MP3 файлом", callback_data=f"dl:mp3:{job_id}"),
+                InlineKeyboardButton(text="🎧 MP3 192k", callback_data=f"dl:mp3:{job_id}"),
+                InlineKeyboardButton(
+                    text=f"🎛 MP3 PRO · {AUDIO_PRO_STARS}⭐",
+                    callback_data=f"enh_menu:mp3_pro:{job_id}",
+                ),
             ],
         ]
     )
@@ -572,12 +588,10 @@ def format_menu_kb(job_id: str) -> InlineKeyboardMarkup:
 def pinterest_menu_kb(job_id: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
+            [InlineKeyboardButton(text="📸 Забрать пикчу", callback_data=f"pin_img:{job_id}")],
             [
-                InlineKeyboardButton(text="🖼 Скачать фото", callback_data=f"pin_img:{job_id}"),
-            ],
-            [
-                InlineKeyboardButton(text="▶ Видео 720p", callback_data=f"dl:vid720:{job_id}"),
-                InlineKeyboardButton(text="📄 Файл 1080p", callback_data=f"dl:doc1080:{job_id}"),
+                InlineKeyboardButton(text="🎞️ 720p", callback_data=f"dl:vid720:{job_id}"),
+                InlineKeyboardButton(text="💎 Raw 1080p", callback_data=f"dl:doc1080:{job_id}"),
             ],
         ]
     )
@@ -588,18 +602,28 @@ def upsells_kb(job_id: str) -> InlineKeyboardMarkup:
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text=f"✨ Апскейл 4K ({UPSCALE_4K_STARS} ⭐)",
+                    text=f"🔮 4K · {UPSCALE_4K_STARS}⭐",
                     callback_data=f"enh_menu:4k:{job_id}",
                 ),
                 InlineKeyboardButton(
-                    text="⚡ 90 FPS (эко)",
+                    text="⚡ 90 FPS",
                     callback_data=f"enh_menu:90:{job_id}",
                 ),
             ],
             [
                 InlineKeyboardButton(
-                    text=f"🚀 120 FPS PRO ({ENHANCE_120_STARS} ⭐)",
+                    text=f"🚀 120 FPS · {ENHANCE_120_STARS}⭐",
                     callback_data=f"enh_menu:120:{job_id}",
+                ),
+                InlineKeyboardButton(
+                    text="🖼️ Рамка",
+                    callback_data=f"wm_free:{job_id}",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text=f"✍️ Свой тег · {WATERMARK_PRO_STARS}⭐",
+                    callback_data=f"enh_menu:wm_pro:{job_id}",
                 ),
             ],
         ]
@@ -607,15 +631,26 @@ def upsells_kb(job_id: str) -> InlineKeyboardMarkup:
 
 
 def enhance_choice_kb(effect: str, job_id: str) -> InlineKeyboardMarkup:
+    if effect == "mp3_pro":
+        return InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(
+                        text="🎧 Забрать трек",
+                        callback_data=f"enh_send:{effect}:doc:{job_id}",
+                    )
+                ]
+            ]
+        )
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text="📄 Файл",
+                    text="📦 Файлом",
                     callback_data=f"enh_send:{effect}:doc:{job_id}",
                 ),
                 InlineKeyboardButton(
-                    text="🎬 Как через галерею",
+                    text="📱 В ленту",
                     callback_data=f"enh_send:{effect}:vid:{job_id}",
                 ),
             ]
@@ -654,12 +689,12 @@ def build_animated_bar(percent: float | None, started_at: float, width: int = 8)
 
 def stage_emoji(task: ActiveProgress) -> str:
     if task.uploading:
-        return "📤"
-    if "скач" in task.stage:
-        return "📥"
+        return "🚀"
+    if "тян" in task.stage or "скач" in task.stage:
+        return "🧲"
     if "копир" in task.stage:
         return "📦"
-    return "⚙️"
+    return "🎛️"
 
 
 def format_progress_reply(task: ActiveProgress) -> str:
@@ -667,37 +702,36 @@ def format_progress_reply(task: ActiveProgress) -> str:
     timer = get_timer_frame(task.started_at)
     ico = stage_emoji(task)
     elapsed = int(time.monotonic() - task.started_at)
-    retry_note = f" · резерв {task.attempt}" if task.attempt > 1 else ""
+    retry_note = f" · бэкап {task.attempt}" if task.attempt > 1 else ""
     label = html.escape(task.label)
     stage = html.escape(task.stage)
 
     if task.uploading:
         bar = build_animated_bar(100.0, task.started_at)
         return (
-            f"{clock} {ico} {label} (отправка в Telegram{retry_note})\n"
-            f"{bar} · {timer} прошло {elapsed} сек · остаток зависит от сети\n"
+            f"{clock} {ico} <b>{label}</b> — уже летит в чат{retry_note}\n"
+            f"{bar} · {timer} {elapsed}с\n"
             f"<i>{SUPPORT_LINE}</i>"
         )
 
     if task.percent is not None:
         rem_pct = max(0.0, 100.0 - task.percent)
         bar = build_animated_bar(task.percent, task.started_at)
-        if task.eta_sec is not None and task.percent < 100.0:
-            eta_part = f"осталось ~{rem_pct:.0f}% ({timer} ~{task.eta_sec} сек)"
-        elif task.percent >= 100.0:
-            eta_part = "рендер завершён"
-        else:
-            eta_part = f"осталось ~{rem_pct:.0f}% ({timer} расчёт...)"
+        eta_part = (
+            f"~{task.eta_sec}с"
+            if (task.eta_sec is not None and task.percent < 100.0)
+            else "финал"
+        )
         return (
-            f"{clock} {ico} {label} ({stage}{retry_note})\n"
-            f"{bar} · прошло {elapsed} сек · {eta_part}\n"
+            f"{clock} {ico} <b>{label}</b> ({stage}{retry_note})\n"
+            f"{bar} · {timer} {elapsed}с · осталось ~{rem_pct:.0f}% ({eta_part})\n"
             f"<i>{SUPPORT_LINE}</i>"
         )
 
     bar = build_animated_bar(None, task.started_at)
     return (
-        f"{clock} {ico} {label} ({stage}{retry_note})\n"
-        f"{bar} · {timer} прошло {elapsed} сек · без оценки остатка\n"
+        f"{clock} {ico} <b>{label}</b> ({stage}{retry_note})\n"
+        f"{bar} · {timer} {elapsed}с\n"
         f"<i>{SUPPORT_LINE}</i>"
     )
 
@@ -707,26 +741,26 @@ def format_status_message(task: ActiveProgress) -> str:
     timer = get_timer_frame(task.started_at)
     ico = stage_emoji(task)
     elapsed = int(time.monotonic() - task.started_at)
-    retry_note = f" · резерв {task.attempt}" if task.attempt > 1 else ""
+    retry_note = f" · бэкап {task.attempt}" if task.attempt > 1 else ""
     label = html.escape(task.label)
     stage = html.escape(task.stage)
 
     if task.uploading:
         return (
-            f"{clock} {ico} {label}\n"
-            f"Этап: отправка в Telegram{retry_note} · {timer} {elapsed} сек\n"
+            f"{clock} {ico} <b>{label}</b>\n"
+            f"Заливаю в чат{retry_note} · {timer} {elapsed}с\n"
             f"<i>{SUPPORT_LINE}</i>"
         )
 
     bar = build_animated_bar(task.percent, task.started_at)
     eta_txt = (
-        f" · {timer} ~{task.eta_sec} сек"
+        f" · {timer} ~{task.eta_sec}с"
         if (task.eta_sec is not None and (task.percent or 0.0) < 100.0)
         else ""
     )
     return (
-        f"{clock} {ico} {label} ({stage}{retry_note})\n"
-        f"{bar} · {elapsed} сек{eta_txt}\n"
+        f"{clock} {ico} <b>{label}</b> ({stage}{retry_note})\n"
+        f"{bar} · {elapsed}с{eta_txt}\n"
         f"<i>{SUPPORT_LINE}</i>"
     )
 
@@ -851,10 +885,8 @@ async def fetch_pinterest_image(url: str, dst_dir: Path) -> Path | None:
         m = OG_IMAGE_RE.search(page_html)
         if m:
             candidates.append(html.unescape(m.group(1)))
-
         for raw_url in PINIMG_RE.findall(page_html):
-            clean = html.unescape(raw_url).split("\\")[0]
-            candidates.append(clean)
+            candidates.append(html.unescape(raw_url).split("\\")[0])
 
         prioritized: list[str] = []
         for cand in candidates:
@@ -898,7 +930,7 @@ async def ensure_job_ready(job: JobRecord, progress: ActiveProgress | None = Non
             return job
 
         if progress:
-            progress.stage = "скачивание"
+            progress.stage = "тяну с сервера"
             progress.stage_started_at = time.monotonic()
             progress.percent = None
             progress.eta_sec = None
@@ -931,7 +963,6 @@ async def ensure_job_ready(job: JobRecord, progress: ActiveProgress | None = Non
             stderr=asyncio.subprocess.PIPE,
         )
         register_proc(task_key, proc)
-
         err_chunks: list[str] = []
 
         async def read_stderr() -> None:
@@ -955,7 +986,6 @@ async def ensure_job_ready(job: JobRecord, progress: ActiveProgress | None = Non
                 if m and progress:
                     progress.percent = min(99.0, float(m.group(1)))
                     progress.eta_sec = parse_eta_to_sec(m.group(2))
-
             await stderr_task
             code = await proc.wait()
         finally:
@@ -963,11 +993,11 @@ async def ensure_job_ready(job: JobRecord, progress: ActiveProgress | None = Non
 
         check_not_cancelled(task_key)
         if code != 0:
-            raise RuntimeError(f"Ошибка yt-dlp: {''.join(err_chunks)[-400:]}")
+            raise RuntimeError(f"yt-dlp споткнулся: {''.join(err_chunks)[-400:]}")
 
         matches = list(job.work_dir.glob("source.*"))
         if not matches:
-            raise RuntimeError("Файл не найден после скачивания.")
+            raise RuntimeError("Файл не нашёлся после загрузки.")
         job.source_path = matches[0]
         await STORAGE.set_source_path(job.job_id, job.source_path)
         return job
@@ -982,7 +1012,7 @@ async def run_ffmpeg_with_progress(
     check_not_cancelled(task_key)
 
     if progress:
-        progress.stage = "обработка"
+        progress.stage = "кручу кадры"
         progress.stage_started_at = time.monotonic()
         progress.attempt = attempt
         progress.processed_sec = 0.0
@@ -1224,7 +1254,7 @@ async def render_video_resolution(
     allowed = ("h264", "hevc", "h265") if as_file else ("h264",)
     if codec in allowed and 0 < src_height <= height:
         if progress:
-            progress.stage = "копирование потока"
+            progress.stage = "копирую без пересжатия"
             progress.stage_started_at = time.monotonic()
             progress.percent = None
             progress.eta_sec = None
@@ -1253,35 +1283,39 @@ async def render_video_resolution(
         f"scale=-2:{height}:force_original_aspect_ratio=decrease:flags=lanczos,"
         "crop=trunc(iw/2)*2:trunc(ih/2)*2"
     )
-    try:
-        await run_ffmpeg_safe(
-            job.source_path,
-            dst,
-            vf=vf,
-            preset="veryfast",
-            crf="18",
-            bitrate=None,
-            threads=2,
-            progress=progress,
-        )
-    except TaskCancelledError:
-        raise
-    except Exception as exc:
-        raise RuntimeError(f"Ошибка ffmpeg ({height}p): {exc}") from exc
+    await run_ffmpeg_safe(
+        job.source_path,
+        dst,
+        vf=vf,
+        preset="veryfast",
+        crf="18",
+        bitrate=None,
+        threads=2,
+        progress=progress,
+    )
     return dst
 
 
 async def render_audio_mp3(
-    job: JobRecord, progress: ActiveProgress | None = None
+    job: JobRecord,
+    pro: bool = False,
+    progress: ActiveProgress | None = None,
 ) -> Path:
     job = await ensure_job_ready(job, progress)
     assert job.source_path is not None
-    dst = job.work_dir / "audio.mp3"
+    dst = job.work_dir / ("audio_pro.mp3" if pro else "audio_free.mp3")
     if dst.exists():
         return dst
 
     if progress and progress.duration_sec <= 0:
         progress.duration_sec = await probe_duration(job.source_path)
+
+    bitrate = "320k" if pro else "192k"
+    af_filter = (
+        "loudnorm=I=-14:TP=-1.5:LRA=11,aformat=sample_fmts=fltp:channel_layouts=stereo"
+        if pro
+        else "aformat=sample_fmts=fltp:channel_layouts=stereo"
+    )
 
     cmd1 = [
         "ffmpeg",
@@ -1299,6 +1333,8 @@ async def render_audio_mp3(
         "-vn",
         "-map_metadata",
         "-1",
+        "-af",
+        af_filter,
         "-ar",
         "48000",
         "-ac",
@@ -1306,7 +1342,7 @@ async def render_audio_mp3(
         "-c:a",
         "libmp3lame",
         "-b:a",
-        "320k",
+        bitrate,
         str(dst),
     ]
     code, err = await run_ffmpeg_with_progress(cmd1, progress, attempt=1)
@@ -1328,7 +1364,7 @@ async def render_audio_mp3(
         "--audio-format",
         "mp3",
         "--audio-quality",
-        "0",
+        "0" if pro else "5",
         "-o",
         audio_tpl,
     ]
@@ -1344,7 +1380,53 @@ async def render_audio_mp3(
         direct_mp3[0].replace(dst)
         return dst
 
-    raise RuntimeError(f"Ошибка ffmpeg (mp3): {(err or err_yt)[-400:]}")
+    raise RuntimeError(f"Звук не собрался: {(err or err_yt)[-400:]}")
+
+
+async def render_watermark_video(
+    job: JobRecord,
+    custom_text: str | None = None,
+    progress: ActiveProgress | None = None,
+) -> Path:
+    job = await ensure_job_ready(job, progress)
+    assert job.source_path is not None
+    slug = uuid.uuid4().hex[:6] if custom_text else "frame"
+    dst = job.work_dir / f"wm_{slug}.mp4"
+
+    async with ENHANCE_SEMAPHORE:
+        check_not_cancelled(progress.task_key if progress else None)
+        pad_vf = (
+            "scale=trunc(iw/2)*2:trunc(ih/2)*2,"
+            "pad=iw+24:ih+24:12:12:color=black@0.75"
+        )
+        if custom_text:
+            safe_txt = escape_drawtext(custom_text)
+            vf = (
+                f"{pad_vf},"
+                f"drawtext=text='{safe_txt}':"
+                "x=w-tw-28:y=h-th-28:"
+                "fontsize=26:fontcolor=white@0.92:"
+                "box=1:boxcolor=black@0.55:boxborderw=10"
+            )
+        else:
+            vf = (
+                f"{pad_vf},"
+                "drawtext=text='NoMark':"
+                "x=w-tw-28:y=h-th-28:"
+                "fontsize=22:fontcolor=white@0.65:"
+                "box=1:boxcolor=black@0.35:boxborderw=8"
+            )
+
+        await run_ffmpeg_safe(
+            job.source_path,
+            dst,
+            vf=vf,
+            preset="veryfast",
+            crf="20",
+            threads=1,
+            progress=progress,
+        )
+    return dst
 
 
 async def render_enhance(
@@ -1392,21 +1474,16 @@ async def render_enhance(
             crf = "18"
             threads = 2
 
-        try:
-            await run_ffmpeg_safe(
-                job.source_path,
-                dst,
-                vf=vf,
-                preset=preset,
-                crf=crf,
-                threads=threads,
-                audio_copy=True,
-                progress=progress,
-            )
-        except TaskCancelledError:
-            raise
-        except Exception as exc:
-            raise RuntimeError(f"Ошибка ffmpeg ({effect}): {exc}") from exc
+        await run_ffmpeg_safe(
+            job.source_path,
+            dst,
+            vf=vf,
+            preset=preset,
+            crf=crf,
+            threads=threads,
+            audio_copy=True,
+            progress=progress,
+        )
     return dst
 
 
@@ -1425,7 +1502,7 @@ async def send_media_safe(
         size_mb = size / (1024 * 1024)
         limit_mb = max_bytes / (1024 * 1024)
         await message.answer(
-            f"Файл слишком большой ({size_mb:.1f} МБ), текущий лимит {limit_mb:.0f} МБ.\n"
+            f"Файл тяжёлый ({size_mb:.1f} МБ), лимит сейчас {limit_mb:.0f} МБ.\n"
             f"<i>{SUPPORT_LINE}</i>"
         )
         return
@@ -1458,8 +1535,9 @@ async def send_media_safe(
 async def execute_enhance_and_send(
     message: Message,
     job: JobRecord,
-    effect: Literal["4k", "90", "120"],
+    effect: Literal["4k", "90", "120", "mp3_pro", "wm_pro"],
     mode: Literal["document", "video"],
+    custom_text: str | None = None,
 ) -> None:
     chat_id = message.chat.id
     task_id = uuid.uuid4().hex[:8]
@@ -1472,25 +1550,48 @@ async def execute_enhance_and_send(
     status = await message.answer(format_status_message(prog), reply_markup=stop_task_kb(task_id))
     anim_task = asyncio.create_task(animate_status_message(status, prog))
     try:
-        output_path = await render_enhance(job, effect, progress=prog)
-        check_not_cancelled(task_key)
-        size_mb = output_path.stat().st_size / (1024 * 1024)
-        label = "файл" if mode == "document" else "галерея"
-        caption_support = f"\nПо всем вопросам пишите мне: {ADMIN_CONTACT}" if ADMIN_CONTACT else ""
-        await send_media_safe(
-            message,
-            output_path,
-            mode,
-            caption=(
-                f"Готово: {title} ({label}, {size_mb:.1f} МБ)"
-                f"{caption_support}"
-            ),
-            reply_markup=upsells_kb(job.job_id),
-            progress=prog,
-        )
+        caption_support = f"\nСаппорт: {ADMIN_CONTACT}" if ADMIN_CONTACT else ""
+        if effect == "mp3_pro":
+            output_path = await render_audio_mp3(job, pro=True, progress=prog)
+            check_not_cancelled(task_key)
+            size_mb = output_path.stat().st_size / (1024 * 1024)
+            await send_media_safe(
+                message,
+                output_path,
+                "audio",
+                caption=f"🎛️ Звук выровнен в 320k ({size_mb:.1f} МБ) — звучит плотно.{caption_support}",
+                progress=prog,
+            )
+        elif effect == "wm_pro":
+            output_path = await render_watermark_video(
+                job, custom_text=custom_text or "PRO", progress=prog
+            )
+            check_not_cancelled(task_key)
+            size_mb = output_path.stat().st_size / (1024 * 1024)
+            await send_media_safe(
+                message,
+                output_path,
+                "video" if mode == "video" else "document",
+                caption=f"✍️ Готово с твоим тегом ({size_mb:.1f} МБ).{caption_support}",
+                reply_markup=upsells_kb(job.job_id),
+                progress=prog,
+            )
+        else:
+            output_path = await render_enhance(job, effect, progress=prog)
+            check_not_cancelled(task_key)
+            size_mb = output_path.stat().st_size / (1024 * 1024)
+            place = "в ленту" if mode == "video" else "файлом"
+            await send_media_safe(
+                message,
+                output_path,
+                mode,
+                caption=f"🔥 {title} готов ({place}, {size_mb:.1f} МБ).{caption_support}",
+                reply_markup=upsells_kb(job.job_id),
+                progress=prog,
+            )
     except TaskCancelledError:
         try:
-            await status.edit_text(f"⏹ Обработка остановлена.\n<i>{SUPPORT_LINE}</i>")
+            await status.edit_text(f"🛑 Тормознули. <i>{SUPPORT_LINE}</i>")
         except Exception:
             pass
         return
@@ -1498,7 +1599,7 @@ async def execute_enhance_and_send(
         logger.exception("Enhance failed")
         try:
             await status.edit_text(
-                f"Ошибка при обработке {html.escape(title)}: {html.escape(str(exc))}\n"
+                f"Не вывезло ({html.escape(title)}): {html.escape(str(exc))}\n"
                 f"<i>{SUPPORT_LINE}</i>"
             )
         except Exception:
@@ -1529,12 +1630,10 @@ async def on_stop_task(callback: CallbackQuery) -> None:
         prog.done = True
 
     await terminate_task_procs(task_key)
-    await callback.answer("Останавливаю...")
+    await callback.answer("Стопаю...")
 
     try:
-        await callback.message.edit_text(
-            f"⏹ Процесс остановлен.\n<i>{SUPPORT_LINE}</i>"
-        )
+        await callback.message.edit_text(f"🛑 Остановлено. <i>{SUPPORT_LINE}</i>")
     except Exception:
         pass
 
@@ -1544,16 +1643,12 @@ async def cmd_start(message: Message, bot: Bot) -> None:
     user = message.from_user
     is_new = await STORAGE.touch_user(user, is_start=True)
     await STORAGE.log_activity(user, "start", "/start")
-    tag = "новый пользователь" if is_new else "повторный /start"
+    tag = "новенький" if is_new else "вернулся"
     await notify_admin_activity(bot, user, f"Нажал /start ({tag})")
 
     await message.answer(
-        "Скинь ссылку на TikTok, Instagram, Pinterest или YouTube / Shorts.\n"
-        f"После скачивания доступны: Апскейл 4K эко ({UPSCALE_4K_STARS} ⭐), "
-        "90 FPS эко (бесплатно) и "
-        f"120 FPS PRO ({ENHANCE_120_STARS} ⭐).\n"
-        "<i>Совет: «Видео» — предпросмотр в плеере, «Файл» — оригинал без сжатия, "
-        "«Аудио MP3» — только звук, для Pinterest можно скачать фото.</i>\n"
+        "Йо, кидай ссылку на TikTok, Reels, Shorts или Pinterest — заберём без лишнего шума.\n\n"
+        "База летит бесплатно, а если захочется выжать максимум — подкинешь звёзд за PRO-вариант.\n"
         f"<i>{SUPPORT_LINE}</i>"
     )
 
@@ -1564,10 +1659,10 @@ async def cmd_stats(message: Message) -> None:
         return
     total_users, started_users, total_logs = await STORAGE.get_stats()
     await message.answer(
-        f"📊 <b>Статистика бота</b>\n"
-        f"• Всего пользователей: <b>{total_users}</b>\n"
-        f"• Нажали /start: <b>{started_users}</b>\n"
-        f"• Записей в логе: <b>{total_logs}</b>\n"
+        f"📊 <b>Стата</b>\n"
+        f"• Людей: <b>{total_users}</b>\n"
+        f"• Жмякнули /start: <b>{started_users}</b>\n"
+        f"• Событий в логе: <b>{total_logs}</b>\n"
         f"• Команды: /users [N], /logs [N], /refund"
     )
 
@@ -1581,12 +1676,12 @@ async def cmd_users(message: Message) -> None:
     limit = max(1, min(limit, 50))
     rows = await STORAGE.get_recent_users(limit=limit)
     if not rows:
-        await message.answer("Пользователей пока нет.")
+        await message.answer("Пока пусто.")
         return
 
-    lines = [f"👥 <b>Последние пользователи ({len(rows)})</b>:"]
+    lines = [f"👥 <b>Последние ({len(rows)})</b>:"]
     for r in rows:
-        uname = f"@{html.escape(r['username'])}" if r["username"] else "без username"
+        uname = f"@{html.escape(r['username'])}" if r["username"] else "без @"
         name = html.escape(" ".join(p for p in (r["first_name"], r["last_name"]) if p) or "—")
         st = "✅" if r["started_at"] else "—"
         lines.append(
@@ -1607,13 +1702,12 @@ async def cmd_logs(message: Message) -> None:
         await message.answer("Логов пока нет.")
         return
 
-    lines = [f"📝 <b>Последние действия ({len(rows)})</b>:"]
+    lines = [f"📝 <b>Лента ({len(rows)})</b>:"]
     for r in rows:
         uname = f"@{html.escape(r['username'])}" if r["username"] else f"id:{r['user_id']}"
         content = html.escape(r["content"].replace("\n", " "))[:140]
         lines.append(f"• [{html.escape(r['kind'])}] <b>{uname}</b>: {content}")
-    text = "\n".join(lines)
-    await message.answer(text[:4000])
+    await message.answer("\n".join(lines)[:4000])
 
 
 @router.message(Command("refund"))
@@ -1623,7 +1717,7 @@ async def cmd_refund(message: Message, bot: Bot) -> None:
     parts = (message.text or "").split()
     if len(parts) != 3 or not parts[1].isdigit():
         await message.answer(
-            "Использование: /refund &lt;user_id&gt; &lt;telegram_payment_charge_id&gt;\n"
+            "Формат: /refund &lt;user_id&gt; &lt;charge_id&gt;\n"
             f"<i>{SUPPORT_LINE}</i>"
         )
         return
@@ -1635,16 +1729,59 @@ async def cmd_refund(message: Message, bot: Bot) -> None:
     )
     if ok:
         await STORAGE.mark_refunded(charge_id)
-        await message.answer("Возврат звёзд выполнен.")
+        await message.answer("Звёзды вернул.")
     else:
-        await message.answer(f"Не удалось выполнить возврат.\n<i>{SUPPORT_LINE}</i>")
+        await message.answer(f"Возврат не прошёл. <i>{SUPPORT_LINE}</i>")
 
 
 @router.message(F.text)
 async def handle_text_or_link(message: Message, bot: Bot) -> None:
     user = message.from_user
-    text = message.text or ""
+    user_id = user.id if user else 0
+    text = (message.text or "").strip()
     await STORAGE.touch_user(user, is_start=False)
+
+    pending = PENDING_WATERMARK.get(user_id)
+    if pending and not text.startswith("/"):
+        job_id, ts = pending
+        if time.monotonic() - ts <= PENDING_TTL_SEC:
+            PENDING_WATERMARK.pop(user_id, None)
+            job = await STORAGE.get_job(job_id)
+            if job:
+                await STORAGE.log_activity(user, "wm_text", text)
+                await notify_admin_activity(
+                    bot, user, f"Задал свой тег: <code>{html.escape(text[:120])}</code>"
+                )
+                if WATERMARK_PRO_STARS > 0 and not is_admin_user(user_id):
+                    payload = json.dumps(
+                        {
+                            "effect": "wm_pro",
+                            "mode": "video",
+                            "job_id": job_id,
+                            "url": job.url,
+                            "custom_text": text[:42],
+                        }
+                    )
+                    await bot.send_invoice(
+                        chat_id=message.chat.id,
+                        title="Свой тег / рамка PRO",
+                        description=f"Нанесём «{text[:42]}» на ролик.",
+                        payload=payload,
+                        provider_token="",
+                        currency="XTR",
+                        prices=[
+                            LabeledPrice(
+                                label="Свой тег PRO", amount=WATERMARK_PRO_STARS
+                            )
+                        ],
+                    )
+                    return
+                await execute_enhance_and_send(
+                    message, job, "wm_pro", "video", custom_text=text
+                )
+                return
+        else:
+            PENDING_WATERMARK.pop(user_id, None)
 
     match = URL_RE.search(text)
     if match:
@@ -1668,12 +1805,11 @@ async def handle_text_or_link(message: Message, bot: Bot) -> None:
             await message.answer("\n\n".join(format_progress_reply(t) for t in active))
             return
         await message.answer(
-            "Пришли корректную ссылку на TikTok, Instagram, Pinterest или YouTube.\n"
+            "Нужна нормальная ссылка — TikTok, Insta, Pinterest или YouTube.\n"
             f"<i>{SUPPORT_LINE}</i>"
         )
         return
 
-    user_id = user.id if user else 0
     url = match.group(0)
     job_id = uuid.uuid4().hex[:10]
     work_dir = Path(tempfile.mkdtemp(prefix=f"nomark_{job_id}_"))
@@ -1689,9 +1825,7 @@ async def handle_text_or_link(message: Message, bot: Bot) -> None:
 
     kb = pinterest_menu_kb(job_id) if is_pinterest_url(url) else format_menu_kb(job_id)
     await message.answer(
-        "Выбери формат скачивания:\n"
-        "<i>Совет: для Pinterest можно сразу нажать «Скачать фото» или выбрать видео.</i>\n"
-        f"<i>{SUPPORT_LINE}</i>",
+        "Поймал. В каком вайбе забираем?",
         reply_markup=kb,
     )
 
@@ -1705,7 +1839,7 @@ async def handle_non_text(message: Message, bot: Bot) -> None:
     if message.caption:
         detail += f" ({message.caption[:120]})"
     await STORAGE.log_activity(user, "media", detail)
-    await notify_admin_activity(bot, user, f"Прислал медиа: <code>{html.escape(detail)}</code>")
+    await notify_admin_activity(bot, user, f"Кинул медиа: <code>{html.escape(detail)}</code>")
 
 
 @router.callback_query(F.data.startswith("pin_img:"))
@@ -1713,19 +1847,19 @@ async def on_pinterest_image(callback: CallbackQuery, bot: Bot) -> None:
     _, job_id = callback.data.split(":", 1)
     job = await STORAGE.get_job(job_id)
     if not job:
-        await callback.answer("Задача устарела, отправь ссылку заново.", show_alert=True)
+        await callback.answer("Ссылка протухла, кинь заново.", show_alert=True)
         return
 
     user = callback.from_user
     await STORAGE.touch_user(user, is_start=False)
     await STORAGE.log_activity(user, "action", f"pin_img:{job.url}")
-    await notify_admin_activity(bot, user, f"Скачивает фото Pinterest: {html.escape(job.url)}")
+    await notify_admin_activity(bot, user, f"Тянет пикчу Pinterest: {html.escape(job.url)}")
 
     chat_id = callback.message.chat.id
     task_id = uuid.uuid4().hex[:8]
     task_key = (chat_id, task_id)
     CANCELLED_TASKS.discard(task_key)
-    prog = ActiveProgress(label="Фото Pinterest", started_at=time.monotonic(), task_key=task_key)
+    prog = ActiveProgress(label="Пикча Pinterest", started_at=time.monotonic(), task_key=task_key)
     ACTIVE_TASKS[task_key] = prog
 
     await callback.answer()
@@ -1737,19 +1871,19 @@ async def on_pinterest_image(callback: CallbackQuery, bot: Bot) -> None:
         photo_path = await fetch_pinterest_image(job.url, job.work_dir)
         check_not_cancelled(task_key)
         if not photo_path or not photo_path.exists():
-            raise RuntimeError("Не удалось найти фото на странице Pinterest.")
+            raise RuntimeError("Картинку не нашли на странице.")
         mb = photo_path.stat().st_size / (1024 * 1024)
-        caption_support = f"\nПо всем вопросам пишите мне: {ADMIN_CONTACT}" if ADMIN_CONTACT else ""
+        caption_support = f"\nСаппорт: {ADMIN_CONTACT}" if ADMIN_CONTACT else ""
         await send_media_safe(
             callback.message,
             photo_path,
             "photo",
-            caption=f"Фото Pinterest ({mb:.2f} МБ){caption_support}",
+            caption=f"📸 Держи ({mb:.2f} МБ).{caption_support}",
             progress=prog,
         )
     except TaskCancelledError:
         try:
-            await status.edit_text(f"⏹ Скачивание остановлено.\n<i>{SUPPORT_LINE}</i>")
+            await status.edit_text(f"🛑 Стопанули. <i>{SUPPORT_LINE}</i>")
         except Exception:
             pass
         return
@@ -1757,8 +1891,69 @@ async def on_pinterest_image(callback: CallbackQuery, bot: Bot) -> None:
         logger.exception("Pinterest photo failed")
         try:
             await status.edit_text(
-                f"Ошибка при скачивании фото: {html.escape(str(exc))}\n<i>{SUPPORT_LINE}</i>"
+                f"Не вышло забрать пикчу: {html.escape(str(exc))}\n<i>{SUPPORT_LINE}</i>"
             )
+        except Exception:
+            pass
+        return
+    finally:
+        prog.done = True
+        anim_task.cancel()
+        await asyncio.gather(anim_task, return_exceptions=True)
+        ACTIVE_TASKS.pop(task_key, None)
+        CANCELLED_TASKS.discard(task_key)
+
+    try:
+        await status.delete()
+    except Exception:
+        pass
+
+
+@router.callback_query(F.data.startswith("wm_free:"))
+async def on_watermark_free(callback: CallbackQuery, bot: Bot) -> None:
+    _, job_id = callback.data.split(":", 1)
+    job = await STORAGE.get_job(job_id)
+    if not job:
+        await callback.answer("Ссылка протухла, кинь заново.", show_alert=True)
+        return
+
+    user = callback.from_user
+    await STORAGE.touch_user(user, is_start=False)
+    await STORAGE.log_activity(user, "action", f"wm_free:{job.url}")
+    await notify_admin_activity(bot, user, f"Базовая рамка: {html.escape(job.url)}")
+
+    chat_id = callback.message.chat.id
+    task_id = uuid.uuid4().hex[:8]
+    task_key = (chat_id, task_id)
+    CANCELLED_TASKS.discard(task_key)
+    prog = ActiveProgress(label="Рамка", started_at=time.monotonic(), task_key=task_key)
+    ACTIVE_TASKS[task_key] = prog
+
+    await callback.answer("Накидываю рамку...")
+    status = await callback.message.answer(format_status_message(prog), reply_markup=stop_task_kb(task_id))
+    anim_task = asyncio.create_task(animate_status_message(status, prog))
+
+    try:
+        path = await render_watermark_video(job, custom_text=None, progress=prog)
+        check_not_cancelled(task_key)
+        mb = path.stat().st_size / (1024 * 1024)
+        await send_media_safe(
+            callback.message,
+            path,
+            "video",
+            caption=f"🖼️ Готово с рамкой ({mb:.1f} МБ).",
+            reply_markup=upsells_kb(job_id),
+            progress=prog,
+        )
+    except TaskCancelledError:
+        try:
+            await status.edit_text(f"🛑 Стопанули. <i>{SUPPORT_LINE}</i>")
+        except Exception:
+            pass
+        return
+    except Exception as exc:
+        try:
+            await status.edit_text(f"Ошибка рамки: {html.escape(str(exc))}\n<i>{SUPPORT_LINE}</i>")
         except Exception:
             pass
         return
@@ -1780,7 +1975,7 @@ async def on_download_format(callback: CallbackQuery, bot: Bot) -> None:
     _, fmt, job_id = callback.data.split(":", 2)
     job = await STORAGE.get_job(job_id)
     if not job:
-        await callback.answer("Задача устарела, отправь ссылку заново.", show_alert=True)
+        await callback.answer("Ссылка протухла, кинь заново.", show_alert=True)
         return
 
     user = callback.from_user
@@ -1795,11 +1990,11 @@ async def on_download_format(callback: CallbackQuery, bot: Bot) -> None:
     task_key = (chat_id, task_id)
     CANCELLED_TASKS.discard(task_key)
     labels = {
-        "vid720": "Видео 720p",
-        "vid1080": "Видео 1080p",
-        "doc720": "Файл 720p",
-        "doc1080": "Файл 1080p",
-        "mp3": "Аудио MP3",
+        "vid720": "720p",
+        "vid1080": "1080p",
+        "doc720": "Raw 720p",
+        "doc1080": "Raw 1080p",
+        "mp3": "MP3 192k",
     }
     title = labels.get(fmt, fmt)
     prog = ActiveProgress(label=title, started_at=time.monotonic(), task_key=task_key)
@@ -1821,25 +2016,25 @@ async def on_download_format(callback: CallbackQuery, bot: Bot) -> None:
                 callback.message,
                 path,
                 mode,
-                caption=f"Готово ({mb:.1f} МБ)",
+                caption=f"✨ Готово ({mb:.1f} МБ) — хошь ещё прокачать?",
                 reply_markup=upsells_kb(job_id),
                 progress=prog,
             )
         elif fmt == "mp3":
-            path = await render_audio_mp3(job, progress=prog)
+            path = await render_audio_mp3(job, pro=False, progress=prog)
             check_not_cancelled(task_key)
             mb = path.stat().st_size / (1024 * 1024)
-            caption_support = f"\nПо всем вопросам пишите мне: {ADMIN_CONTACT}" if ADMIN_CONTACT else ""
+            caption_support = f"\nСаппорт: {ADMIN_CONTACT}" if ADMIN_CONTACT else ""
             await send_media_safe(
                 callback.message,
                 path,
                 "audio",
-                caption=f"Аудио MP3 ({mb:.1f} МБ){caption_support}",
+                caption=f"🎧 MP3 192k ({mb:.1f} МБ).{caption_support}",
                 progress=prog,
             )
     except TaskCancelledError:
         try:
-            await status.edit_text(f"⏹ Обработка остановлена.\n<i>{SUPPORT_LINE}</i>")
+            await status.edit_text(f"🛑 Стопанули. <i>{SUPPORT_LINE}</i>")
         except Exception:
             pass
         return
@@ -1847,7 +2042,7 @@ async def on_download_format(callback: CallbackQuery, bot: Bot) -> None:
         logger.exception("Download failed")
         try:
             await status.edit_text(
-                f"Ошибка при обработке: {html.escape(str(exc))}\n<i>{SUPPORT_LINE}</i>"
+                f"Не вывезло: {html.escape(str(exc))}\n<i>{SUPPORT_LINE}</i>"
             )
         except Exception:
             pass
@@ -1870,17 +2065,26 @@ async def on_enhance_menu(callback: CallbackQuery) -> None:
     _, effect, job_id = callback.data.split(":", 2)
     job = await STORAGE.get_job(job_id)
     if not job:
-        await callback.answer("Задача устарела, отправь ссылку заново.", show_alert=True)
+        await callback.answer("Ссылка протухла, кинь заново.", show_alert=True)
+        return
+
+    user_id = callback.from_user.id if callback.from_user else 0
+    await callback.answer()
+
+    if effect == "wm_pro":
+        PENDING_WATERMARK[user_id] = (job_id, time.monotonic())
+        await callback.message.answer(
+            f"✍️ Кидай следующим сообщением текст или @ник (до 42 символов) — "
+            f"накинем на ролик. Цена: <b>{WATERMARK_PRO_STARS}⭐</b>.\n"
+            f"<i>{SUPPORT_LINE}</i>"
+        )
         return
 
     title = ENHANCE_TITLES.get(effect, effect)
     stars = effect_price_stars(effect)
-    price_note = f" · {stars} ⭐" if stars > 0 else " · бесплатно"
-    await callback.answer()
+    price_note = f" · {stars}⭐" if stars > 0 else " · фри"
     await callback.message.answer(
-        f"Как отправить результат ({html.escape(title)}{price_note})?\n"
-        "<i>Совет: «Файл» — без сжатия в чате; «Как через галерею» — с превью видео.</i>\n"
-        f"<i>{SUPPORT_LINE}</i>",
+        f"<b>{html.escape(title)}</b>{price_note} — как кидать?",
         reply_markup=enhance_choice_kb(effect, job_id),
     )
 
@@ -1890,11 +2094,11 @@ async def on_enhance_send(callback: CallbackQuery, bot: Bot) -> None:
     _, effect, mode_short, job_id = callback.data.split(":", 3)
     job = await STORAGE.get_job(job_id)
     if not job:
-        await callback.answer("Задача устарела, отправь ссылку заново.", show_alert=True)
+        await callback.answer("Ссылка протухла, кинь заново.", show_alert=True)
         return
 
-    if effect not in ("4k", "90", "120"):
-        await callback.answer("Неизвестный режим.", show_alert=True)
+    if effect not in ("4k", "90", "120", "mp3_pro", "wm_pro"):
+        await callback.answer("Не тот режим.", show_alert=True)
         return
 
     mode: Literal["document", "video"] = "document" if mode_short == "doc" else "video"
@@ -1905,7 +2109,7 @@ async def on_enhance_send(callback: CallbackQuery, bot: Bot) -> None:
     await STORAGE.touch_user(user, is_start=False)
     await STORAGE.log_activity(user, "enhance", f"{effect}:{mode}:{job.url}")
     await notify_admin_activity(
-        bot, user, f"Запустил {html.escape(effect)} ({mode}) для {html.escape(job.url)}"
+        bot, user, f"Жмёт {html.escape(effect)} ({mode}) для {html.escape(job.url)}"
     )
 
     if stars > 0 and not is_admin_user(user_id):
@@ -1919,15 +2123,10 @@ async def on_enhance_send(callback: CallbackQuery, bot: Bot) -> None:
             }
         )
         title = ENHANCE_TITLES[effect]
-        desc_support = f" По всем вопросам пишите мне: {ADMIN_CONTACT}" if ADMIN_CONTACT else ""
         await bot.send_invoice(
             chat_id=callback.message.chat.id,
             title=title,
-            description=(
-                f"Обработка {title} "
-                f"({'файл' if mode == 'document' else 'как через галерею'})."
-                f"{desc_support}"
-            ),
+            description=f"Прокачка {title} в NoMark.",
             payload=payload,
             provider_token="",
             currency="XTR",
@@ -1935,11 +2134,7 @@ async def on_enhance_send(callback: CallbackQuery, bot: Bot) -> None:
         )
         return
 
-    if stars > 0 and is_admin_user(user_id):
-        await callback.answer("Запускаю обработку (админ-доступ)...")
-    else:
-        await callback.answer(f"Запускаю {ENHANCE_TITLES[effect]}...")
-
+    await callback.answer("Погнали...")
     await execute_enhance_and_send(callback.message, job, effect, mode)
 
 
@@ -1947,20 +2142,20 @@ async def on_enhance_send(callback: CallbackQuery, bot: Bot) -> None:
 async def on_pre_checkout(pre_checkout_query: PreCheckoutQuery) -> None:
     try:
         if pre_checkout_query.currency != "XTR":
-            await pre_checkout_query.answer(ok=False, error_message="Неверная валюта.")
+            await pre_checkout_query.answer(ok=False, error_message="Нужны звёзды XTR.")
             return
         data = json.loads(pre_checkout_query.invoice_payload)
         effect = data.get("effect")
         if effect not in PAID_EFFECTS or not data.get("url"):
-            await pre_checkout_query.answer(ok=False, error_message="Некорректный заказ.")
+            await pre_checkout_query.answer(ok=False, error_message="Битый заказ.")
             return
         expected_stars = effect_price_stars(effect)
         if pre_checkout_query.total_amount < expected_stars:
-            await pre_checkout_query.answer(ok=False, error_message="Неверная сумма.")
+            await pre_checkout_query.answer(ok=False, error_message="Мало звёзд.")
             return
         await pre_checkout_query.answer(ok=True)
     except Exception:
-        await pre_checkout_query.answer(ok=False, error_message="Ошибка проверки счёта.")
+        await pre_checkout_query.answer(ok=False, error_message="Сбой проверки.")
 
 
 @router.message(F.successful_payment)
@@ -1972,22 +2167,19 @@ async def on_successful_payment(message: Message, bot: Bot) -> None:
     try:
         data = json.loads(payment.invoice_payload)
     except Exception:
-        await message.answer(
-            f"Оплата прошла, но не удалось прочитать данные заказа.\n<i>{SUPPORT_LINE}</i>"
-        )
+        await message.answer(f"Звёзды дошли, но заказ не прочитался. <i>{SUPPORT_LINE}</i>")
         return
 
     effect = data.get("effect")
     mode = data.get("mode")
     job_id = data.get("job_id")
     url = data.get("url")
+    custom_text = data.get("custom_text")
     user = message.from_user
     user_id = user.id if user else 0
 
     if effect not in PAID_EFFECTS or mode not in ("document", "video") or not job_id or not url:
-        await message.answer(
-            f"Оплата получена, но данные задачи неполные.\n<i>{SUPPORT_LINE}</i>"
-        )
+        await message.answer(f"Звёзды дошли, но данных задачи не хватило. <i>{SUPPORT_LINE}</i>")
         return
 
     is_new = await STORAGE.record_payment_if_new(
@@ -2003,7 +2195,7 @@ async def on_successful_payment(message: Message, bot: Bot) -> None:
 
     await STORAGE.log_activity(user, "payment", f"{payment.total_amount} XTR · {effect}")
     await notify_admin_activity(
-        bot, user, f"Оплатил <b>{payment.total_amount} ⭐</b> за {html.escape(effect)}"
+        bot, user, f"Занёс <b>{payment.total_amount}⭐</b> за {html.escape(effect)}"
     )
 
     job = await STORAGE.get_job(job_id)
@@ -2019,7 +2211,9 @@ async def on_successful_payment(message: Message, bot: Bot) -> None:
         )
         await STORAGE.save_job(job)
 
-    await execute_enhance_and_send(message, job, effect, mode)
+    await execute_enhance_and_send(
+        message, job, effect, mode, custom_text=custom_text
+    )
 
 
 async def cleanup_loop() -> None:
