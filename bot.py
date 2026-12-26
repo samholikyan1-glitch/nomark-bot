@@ -55,6 +55,7 @@ PINIMG_RE = re.compile(r"https://i\.pinimg\.com/[^\s\"'<>\\]+", re.IGNORECASE)
 UPSCALE_4K_STARS = int(os.getenv("UPSCALE_4K_STARS", "15"))
 ENHANCE_120_STARS = int(os.getenv("ENHANCE_120_STARS", "35"))
 AUDIO_PRO_STARS = int(os.getenv("AUDIO_PRO_STARS", "10"))
+REF_BONUS_PER_FRIEND = int(os.getenv("REF_BONUS_PER_FRIEND", "1"))
 
 PAID_EFFECTS = ("4k", "120", "mp3_pro")
 JOB_TTL_SECONDS = int(os.getenv("JOB_TTL_HOURS", "6")) * 3600
@@ -265,10 +266,28 @@ class Storage:
                     last_name TEXT,
                     started_at REAL,
                     last_seen_at REAL NOT NULL,
-                    messages_count INTEGER NOT NULL DEFAULT 0
+                    messages_count INTEGER NOT NULL DEFAULT 0,
+                    is_banned INTEGER NOT NULL DEFAULT 0,
+                    referred_by INTEGER,
+                    referrals_count INTEGER NOT NULL DEFAULT 0,
+                    bonus_credits INTEGER NOT NULL DEFAULT 0
                 )
                 """
             )
+            # Мягкая миграция для старых баз SQLite
+            cols = {
+                row["name"]
+                for row in self.conn.execute("PRAGMA table_info(users)").fetchall()
+            }
+            if "is_banned" not in cols:
+                self.conn.execute("ALTER TABLE users ADD COLUMN is_banned INTEGER NOT NULL DEFAULT 0")
+            if "referred_by" not in cols:
+                self.conn.execute("ALTER TABLE users ADD COLUMN referred_by INTEGER")
+            if "referrals_count" not in cols:
+                self.conn.execute("ALTER TABLE users ADD COLUMN referrals_count INTEGER NOT NULL DEFAULT 0")
+            if "bonus_credits" not in cols:
+                self.conn.execute("ALTER TABLE users ADD COLUMN bonus_credits INTEGER NOT NULL DEFAULT 0")
+
             self.conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS activity_log (
@@ -316,6 +335,81 @@ class Storage:
                 )
             return is_new
 
+    async def is_banned(self, user_id: int | None) -> bool:
+        if not user_id or user_id == ADMIN_ID:
+            return False
+        async with self.lock:
+            row = self.conn.execute(
+                "SELECT is_banned FROM users WHERE user_id = ?", (user_id,)
+            ).fetchone()
+        return bool(row and row["is_banned"])
+
+    async def set_ban(self, target_id: int, banned: bool) -> None:
+        now = time.time()
+        async with self.lock:
+            with self.conn:
+                self.conn.execute(
+                    """
+                    INSERT INTO users (user_id, last_seen_at, is_banned)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(user_id) DO UPDATE SET is_banned = excluded.is_banned
+                    """,
+                    (target_id, now, 1 if banned else 0),
+                )
+
+    async def apply_referral_if_eligible(self, new_user_id: int, referrer_id: int) -> bool:
+        if new_user_id == referrer_id:
+            return False
+        async with self.lock:
+            row = self.conn.execute(
+                "SELECT referred_by FROM users WHERE user_id = ?", (new_user_id,)
+            ).fetchone()
+            if not row or row["referred_by"] is not None:
+                return False
+            ref_row = self.conn.execute(
+                "SELECT user_id FROM users WHERE user_id = ?", (referrer_id,)
+            ).fetchone()
+            if not ref_row:
+                return False
+            with self.conn:
+                self.conn.execute(
+                    "UPDATE users SET referred_by = ? WHERE user_id = ?",
+                    (referrer_id, new_user_id),
+                )
+                self.conn.execute(
+                    """
+                    UPDATE users
+                    SET referrals_count = referrals_count + 1,
+                        bonus_credits = bonus_credits + ?
+                    WHERE user_id = ?
+                    """,
+                    (REF_BONUS_PER_FRIEND, referrer_id),
+                )
+            return True
+
+    async def get_referral_stats(self, user_id: int) -> tuple[int, int]:
+        async with self.lock:
+            row = self.conn.execute(
+                "SELECT referrals_count, bonus_credits FROM users WHERE user_id = ?",
+                (user_id,),
+            ).fetchone()
+        if not row:
+            return 0, 0
+        return int(row["referrals_count"]), int(row["bonus_credits"])
+
+    async def consume_bonus_credit(self, user_id: int) -> bool:
+        async with self.lock:
+            with self.conn:
+                cur = self.conn.execute(
+                    """
+                    UPDATE users
+                    SET bonus_credits = bonus_credits - 1
+                    WHERE user_id = ? AND bonus_credits > 0
+                    """,
+                    (user_id,),
+                )
+            return cur.rowcount > 0
+
     async def log_activity(
         self, user: User | None, kind: str, content: str
     ) -> None:
@@ -331,20 +425,24 @@ class Storage:
                     (user.id, user.username, kind, content[:1500], time.time()),
                 )
 
-    async def get_stats(self) -> tuple[int, int, int]:
+    async def get_stats(self) -> tuple[int, int, int, int]:
         async with self.lock:
             total_users = self.conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
             started_users = self.conn.execute(
                 "SELECT COUNT(*) FROM users WHERE started_at IS NOT NULL"
             ).fetchone()[0]
+            banned_users = self.conn.execute(
+                "SELECT COUNT(*) FROM users WHERE is_banned = 1"
+            ).fetchone()[0]
             total_logs = self.conn.execute("SELECT COUNT(*) FROM activity_log").fetchone()[0]
-        return total_users, started_users, total_logs
+        return total_users, started_users, banned_users, total_logs
 
     async def get_recent_users(self, limit: int = 25) -> list[sqlite3.Row]:
         async with self.lock:
             return self.conn.execute(
                 """
-                SELECT user_id, username, first_name, last_name, started_at, last_seen_at, messages_count
+                SELECT user_id, username, first_name, last_name, started_at, last_seen_at,
+                       messages_count, is_banned, referrals_count, bonus_credits
                 FROM users
                 ORDER BY last_seen_at DESC
                 LIMIT ?
@@ -456,6 +554,19 @@ class Storage:
 
 
 STORAGE = Storage(DB_PATH)
+
+
+class BanCheckMiddleware(BaseMiddleware):
+    async def __call__(self, handler, event: TelegramObject, data: dict):
+        user: User | None = data.get("event_from_user")
+        if user and await STORAGE.is_banned(user.id):
+            if isinstance(event, CallbackQuery):
+                try:
+                    await event.answer("Доступ ограничен.", show_alert=True)
+                except Exception:
+                    pass
+            return None
+        return await handler(event, data)
 
 
 async def notify_admin_activity(
@@ -1588,28 +1699,97 @@ async def on_stop_task(callback: CallbackQuery) -> None:
 async def cmd_start(message: Message, bot: Bot) -> None:
     user = message.from_user
     is_new = await STORAGE.touch_user(user, is_start=True)
-    await STORAGE.log_activity(user, "start", "/start")
+
+    # Проверяем реферальную ссылку вида /start ref_123456
+    ref_note = ""
+    parts = (message.text or "").split(maxsplit=1)
+    if is_new and user and len(parts) > 1 and parts[1].startswith("ref_"):
+        raw_ref = parts[1][4:].strip()
+        if raw_ref.isdigit():
+            referrer_id = int(raw_ref)
+            applied = await STORAGE.apply_referral_if_eligible(user.id, referrer_id)
+            if applied:
+                ref_note = f" (пришёл по рефералке от {referrer_id})"
+                try:
+                    await bot.send_message(
+                        referrer_id,
+                        f"🎁 По твоей ссылке зашёл друг! Накинул тебе "
+                        f"<b>+{REF_BONUS_PER_FRIEND}</b> бесплатный PRO-прогон (4K / 120 FPS / MP3 PRO).",
+                    )
+                except Exception:
+                    pass
+
+    await STORAGE.log_activity(user, "start", f"/start{ref_note}")
     tag = "новенький" if is_new else "вернулся"
-    await notify_admin_activity(bot, user, f"Нажал /start ({tag})")
+    await notify_admin_activity(bot, user, f"Нажал /start ({tag}){ref_note}")
 
     await message.answer(
         "Йо, кидай ссылку на TikTok, Reels, Shorts или Pinterest — заберём без лишнего шума.\n\n"
-        "База летит бесплатно, а если захочется выжать максимум — подкинешь звёзд за PRO-вариант.\n"
+        "База летит бесплатно, а за приглашённого друга (/ref) даём бесплатный PRO-прогон!\n"
         f"<i>{SUPPORT_LINE}</i>"
     )
+
+
+@router.message(Command("ref"))
+async def cmd_ref(message: Message, bot: Bot) -> None:
+    user = message.from_user
+    if not user:
+        return
+    await STORAGE.touch_user(user, is_start=False)
+    me = await bot.get_me()
+    ref_link = f"https://t.me/{me.username}?start=ref_{user.id}"
+    refs, bonuses = await STORAGE.get_referral_stats(user.id)
+    await message.answer(
+        f"🎁 <b>Зови друзей — забирай PRO бесплатно</b>\n\n"
+        f"Твоя ссылка:\n<code>{ref_link}</code>\n\n"
+        f"• Приглашено: <b>{refs}</b>\n"
+        f"• Свободных PRO-бонусов: <b>{bonuses}</b>\n\n"
+        f"За каждого нового друга прилетает <b>+{REF_BONUS_PER_FRIEND}</b> бесплатный прогон "
+        "(4K, 120 FPS или MP3 PRO — спишется сам вместо звёзд)."
+    )
+
+
+@router.message(Command("ban"))
+async def cmd_ban(message: Message) -> None:
+    if not is_admin_user(message.from_user.id if message.from_user else None):
+        return
+    parts = (message.text or "").split()
+    if len(parts) != 2 or not parts[1].isdigit():
+        await message.answer("Формат: <code>/ban &lt;user_id&gt;</code>")
+        return
+    target_id = int(parts[1])
+    if target_id == ADMIN_ID:
+        await message.answer("Себя банить нельзя.")
+        return
+    await STORAGE.set_ban(target_id, True)
+    await message.answer(f"🚫 Пользователь <code>{target_id}</code> забанен.")
+
+
+@router.message(Command("unban"))
+async def cmd_unban(message: Message) -> None:
+    if not is_admin_user(message.from_user.id if message.from_user else None):
+        return
+    parts = (message.text or "").split()
+    if len(parts) != 2 or not parts[1].isdigit():
+        await message.answer("Формат: <code>/unban &lt;user_id&gt;</code>")
+        return
+    target_id = int(parts[1])
+    await STORAGE.set_ban(target_id, False)
+    await message.answer(f"✅ Пользователь <code>{target_id}</code> разбанен.")
 
 
 @router.message(Command("stats"))
 async def cmd_stats(message: Message) -> None:
     if not is_admin_user(message.from_user.id if message.from_user else None):
         return
-    total_users, started_users, total_logs = await STORAGE.get_stats()
+    total_users, started_users, banned_users, total_logs = await STORAGE.get_stats()
     await message.answer(
         f"📊 <b>Стата</b>\n"
         f"• Людей: <b>{total_users}</b>\n"
         f"• Жмякнули /start: <b>{started_users}</b>\n"
+        f"• В бане: <b>{banned_users}</b>\n"
         f"• Событий в логе: <b>{total_logs}</b>\n"
-        f"• Команды: /users [N], /logs [N], /refund"
+        f"• Команды: /users [N], /logs [N], /ban &lt;id&gt;, /unban &lt;id&gt;, /refund"
     )
 
 
@@ -1630,8 +1810,10 @@ async def cmd_users(message: Message) -> None:
         uname = f"@{html.escape(r['username'])}" if r["username"] else "без @"
         name = html.escape(" ".join(p for p in (r["first_name"], r["last_name"]) if p) or "—")
         st = "✅" if r["started_at"] else "—"
+        ban_tag = " 🚫" if r["is_banned"] else ""
         lines.append(
-            f"• <code>{r['user_id']}</code> · {uname} · {name} · start:{st} · msgs:{r['messages_count']}"
+            f"• <code>{r['user_id']}</code>{ban_tag} · {uname} · {name} · "
+            f"start:{st} · refs:{r['referrals_count']} · bon:{r['bonus_credits']} · msgs:{r['messages_count']}"
         )
     await message.answer("\n".join(lines))
 
@@ -2006,6 +2188,12 @@ async def on_enhance_send(callback: CallbackQuery, bot: Bot) -> None:
     )
 
     if stars > 0 and not is_admin_user(user_id):
+        if await STORAGE.consume_bonus_credit(user_id):
+            await callback.answer("Списал 1 бонус за друга!")
+            await callback.message.answer("🎁 Пошёл бесплатный PRO-прогон за приглашённого друга.")
+            await execute_enhance_and_send(callback.message, job, effect, mode)
+            return
+
         await callback.answer()
         payload = json.dumps(
             {
@@ -2121,6 +2309,8 @@ async def main() -> None:
     dp = Dispatcher()
     dp.message.middleware(DeduplicateUpdatesMiddleware())
     dp.callback_query.middleware(DeduplicateUpdatesMiddleware())
+    dp.message.middleware(BanCheckMiddleware())
+    dp.callback_query.middleware(BanCheckMiddleware())
     dp.include_router(router)
 
     await bot.delete_webhook(drop_pending_updates=True)
