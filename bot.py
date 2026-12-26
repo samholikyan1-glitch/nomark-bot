@@ -45,6 +45,8 @@ YT_PROGRESS_RE = re.compile(
 )
 
 UPSCALE_4K_STARS = int(os.getenv("UPSCALE_4K_STARS", "15"))
+ENHANCE_120_STARS = int(os.getenv("ENHANCE_120_STARS", "35"))
+PAID_EFFECTS = ("4k", "120")
 JOB_TTL_SECONDS = int(os.getenv("JOB_TTL_HOURS", "6")) * 3600
 DB_PATH = Path(os.getenv("DB_PATH", "/tmp/nomark_bot.db"))
 
@@ -60,17 +62,26 @@ SUPPORT_LINE = (
 )
 
 ENHANCE_TITLES: dict[str, str] = {
-    "4k": "Апскейл 4K",
-    "90": "90 FPS (HQ)",
-    "120": "120 FPS (HQ)",
+    "4k": "Апскейл 4K (эко)",
+    "90": "90 FPS (эко)",
+    "120": "120 FPS (PRO)",
 }
 
 CLOCK_FRAMES = ("⏳", "⌛")
 TIMER_FRAMES = ("⏱", "⏲")
 JOB_LOCKS: dict[str, asyncio.Lock] = {}
+ENHANCE_SEMAPHORE = asyncio.Semaphore(1)
 
 SEEN_UPDATES: dict[str, float] = {}
 SEEN_TTL_SEC = 120.0
+
+
+def effect_price_stars(effect: str) -> int:
+    if effect == "4k":
+        return UPSCALE_4K_STARS
+    if effect == "120":
+        return ENHANCE_120_STARS
+    return 0
 
 
 class DeduplicateUpdatesMiddleware(BaseMiddleware):
@@ -343,15 +354,15 @@ def upsells_kb(job_id: str) -> InlineKeyboardMarkup:
                 InlineKeyboardButton(
                     text=f"✨ Апскейл 4K ({UPSCALE_4K_STARS} ⭐)",
                     callback_data=f"enh_menu:4k:{job_id}",
-                )
+                ),
+                InlineKeyboardButton(
+                    text="⚡ 90 FPS (эко)",
+                    callback_data=f"enh_menu:90:{job_id}",
+                ),
             ],
             [
                 InlineKeyboardButton(
-                    text="⚡ Плавность 90 FPS",
-                    callback_data=f"enh_menu:90:{job_id}",
-                ),
-                InlineKeyboardButton(
-                    text="🚀 Плавность 120 FPS",
+                    text=f"🚀 120 FPS PRO ({ENHANCE_120_STARS} ⭐)",
                     callback_data=f"enh_menu:120:{job_id}",
                 ),
             ],
@@ -727,6 +738,7 @@ async def run_ffmpeg_safe(
     preset: str = "fast",
     crf: str = "18",
     bitrate: str | None = None,
+    threads: int = 2,
     audio_copy: bool = False,
     progress: ActiveProgress | None = None,
 ) -> None:
@@ -777,7 +789,7 @@ async def run_ffmpeg_safe(
         preset,
         *rate_args,
         "-threads",
-        "2",
+        str(max(1, threads)),
         *audio_args,
         "-movflags",
         "+faststart",
@@ -808,10 +820,10 @@ async def run_ffmpeg_safe(
         "-c:v",
         "libx264",
         "-preset",
-        preset,
+        "ultrafast",
         *rate_args,
         "-threads",
-        "2",
+        "1",
         "-af",
         "aresample=async=1:first_pts=0",
         "-ar",
@@ -848,10 +860,10 @@ async def run_ffmpeg_safe(
         "-c:v",
         "libx264",
         "-preset",
-        preset,
+        "ultrafast",
         *rate_args,
         "-threads",
-        "2",
+        "1",
         "-an",
         "-movflags",
         "+faststart",
@@ -915,6 +927,7 @@ async def render_video_resolution(
             preset="veryfast",
             crf="18",
             bitrate=None,
+            threads=2,
             progress=progress,
         )
     except Exception as exc:
@@ -975,34 +988,52 @@ async def render_enhance(
     if dst.exists():
         return dst
 
-    if effect == "4k":
-        vf = (
-            "scale=2160:-2:force_original_aspect_ratio=decrease:flags=lanczos,"
-            "crop=trunc(iw/2)*2:trunc(ih/2)*2"
-        )
-    elif effect == "90":
-        vf = (
-            "minterpolate=fps=90:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1,"
-            "crop=trunc(iw/2)*2:trunc(ih/2)*2"
-        )
-    else:
-        vf = (
-            "minterpolate=fps=120:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1,"
-            "crop=trunc(iw/2)*2:trunc(ih/2)*2"
-        )
+    async with ENHANCE_SEMAPHORE:
+        if dst.exists():
+            return dst
 
-    try:
-        await run_ffmpeg_safe(
-            job.source_path,
-            dst,
-            vf=vf,
-            preset="fast",
-            crf="17",
-            audio_copy=True,
-            progress=progress,
-        )
-    except Exception as exc:
-        raise RuntimeError(f"Ошибка ffmpeg ({effect}): {exc}") from exc
+        if effect == "4k":
+            # Эко-режим: наполовину нагрузки (bilinear/fast, 1 поток)
+            vf = (
+                "scale=2160:-2:force_original_aspect_ratio=decrease:flags=bilinear,"
+                "crop=trunc(iw/2)*2:trunc(ih/2)*2"
+            )
+            preset = "superfast"
+            crf = "21"
+            threads = 1
+        elif effect == "90":
+            # Эко-режим: облегчённый 90 FPS без тяжёлого mci
+            vf = (
+                "scale=-2:1080:force_original_aspect_ratio=decrease:flags=bilinear,"
+                "fps=90,"
+                "crop=trunc(iw/2)*2:trunc(ih/2)*2"
+            )
+            preset = "ultrafast"
+            crf = "22"
+            threads = 1
+        else:
+            # Полная мощность PRO для 120 FPS
+            vf = (
+                "minterpolate=fps=120:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1,"
+                "crop=trunc(iw/2)*2:trunc(ih/2)*2"
+            )
+            preset = "medium"
+            crf = "16"
+            threads = max(2, min(4, os.cpu_count() or 2))
+
+        try:
+            await run_ffmpeg_safe(
+                job.source_path,
+                dst,
+                vf=vf,
+                preset=preset,
+                crf=crf,
+                threads=threads,
+                audio_copy=True,
+                progress=progress,
+            )
+        except Exception as exc:
+            raise RuntimeError(f"Ошибка ffmpeg ({effect}): {exc}") from exc
     return dst
 
 
@@ -1075,6 +1106,7 @@ async def execute_enhance_and_send(
                 f"Готово: {title} ({label}, {size_mb:.1f} МБ)"
                 f"{caption_support}"
             ),
+            reply_markup=upsells_kb(job.job_id),
             progress=prog,
         )
     except Exception as exc:
@@ -1097,8 +1129,9 @@ async def execute_enhance_and_send(
 async def cmd_start(message: Message) -> None:
     await message.answer(
         "Скинь ссылку на TikTok, Instagram или YouTube / Shorts.\n"
-        f"После скачивания можно выбрать Апскейл 4K ({UPSCALE_4K_STARS} ⭐) "
-        "или отдельную обработку плавности 90 / 120 FPS.\n"
+        f"После скачивания доступны: Апскейл 4K эко ({UPSCALE_4K_STARS} ⭐), "
+        "90 FPS эко (бесплатно) и "
+        f"120 FPS PRO на полную мощность ({ENHANCE_120_STARS} ⭐).\n"
         "<i>Совет: «Видео» — предпросмотр в плеере, «Файл» — оригинал без сжатия, "
         "«Аудио MP3» — только звук.</i>\n"
         f"<i>{SUPPORT_LINE}</i>"
@@ -1207,6 +1240,7 @@ async def on_download_format(callback: CallbackQuery) -> None:
                 path,
                 mode,
                 caption=f"Готово ({mb:.1f} МБ)",
+                reply_markup=upsells_kb(job_id),
                 progress=prog,
             )
         elif fmt == "mp3":
@@ -1244,9 +1278,11 @@ async def on_enhance_menu(callback: CallbackQuery) -> None:
         return
 
     title = ENHANCE_TITLES.get(effect, effect)
+    stars = effect_price_stars(effect)
+    price_note = f" · {stars} ⭐" if stars > 0 else " · бесплатно"
     await callback.answer()
     await callback.message.answer(
-        f"Как отправить результат ({html.escape(title)})?\n"
+        f"Как отправить результат ({html.escape(title)}{price_note})?\n"
         "<i>Совет: «Файл» — без сжатия в чате; «Как через галерею» — с превью видео.</i>\n"
         f"<i>{SUPPORT_LINE}</i>",
         reply_markup=enhance_choice_kb(effect, job_id),
@@ -1267,34 +1303,36 @@ async def on_enhance_send(callback: CallbackQuery, bot: Bot) -> None:
 
     mode: Literal["document", "video"] = "document" if mode_short == "doc" else "video"
     user_id = callback.from_user.id if callback.from_user else 0
+    stars = effect_price_stars(effect)
 
-    if effect == "4k" and not is_admin_user(user_id):
+    if stars > 0 and not is_admin_user(user_id):
         await callback.answer()
         payload = json.dumps(
             {
-                "effect": "4k",
+                "effect": effect,
                 "mode": mode,
                 "job_id": job_id,
                 "url": job.url,
             }
         )
+        title = ENHANCE_TITLES[effect]
         desc_support = f" По всем вопросам пишите мне: {ADMIN_CONTACT}" if ADMIN_CONTACT else ""
         await bot.send_invoice(
             chat_id=callback.message.chat.id,
-            title="Апскейл 4K",
+            title=title,
             description=(
-                f"Обработка видео в 4K "
+                f"Обработка {title} "
                 f"({'файл' if mode == 'document' else 'как через галерею'})."
                 f"{desc_support}"
             ),
             payload=payload,
             provider_token="",
             currency="XTR",
-            prices=[LabeledPrice(label="Апскейл 4K", amount=UPSCALE_4K_STARS)],
+            prices=[LabeledPrice(label=title, amount=stars)],
         )
         return
 
-    if effect == "4k" and is_admin_user(user_id):
+    if stars > 0 and is_admin_user(user_id):
         await callback.answer("Запускаю обработку (админ-доступ)...")
     else:
         await callback.answer(f"Запускаю {ENHANCE_TITLES[effect]}...")
@@ -1308,12 +1346,14 @@ async def on_pre_checkout(pre_checkout_query: PreCheckoutQuery) -> None:
         if pre_checkout_query.currency != "XTR":
             await pre_checkout_query.answer(ok=False, error_message="Неверная валюта.")
             return
-        if pre_checkout_query.total_amount < UPSCALE_4K_STARS:
-            await pre_checkout_query.answer(ok=False, error_message="Неверная сумма.")
-            return
         data = json.loads(pre_checkout_query.invoice_payload)
-        if data.get("effect") != "4k" or not data.get("url"):
+        effect = data.get("effect")
+        if effect not in PAID_EFFECTS or not data.get("url"):
             await pre_checkout_query.answer(ok=False, error_message="Некорректный заказ.")
+            return
+        expected_stars = effect_price_stars(effect)
+        if pre_checkout_query.total_amount < expected_stars:
+            await pre_checkout_query.answer(ok=False, error_message="Неверная сумма.")
             return
         await pre_checkout_query.answer(ok=True)
     except Exception:
@@ -1340,7 +1380,7 @@ async def on_successful_payment(message: Message) -> None:
     url = data.get("url")
     user_id = message.from_user.id if message.from_user else 0
 
-    if effect != "4k" or mode not in ("document", "video") or not job_id or not url:
+    if effect not in PAID_EFFECTS or mode not in ("document", "video") or not job_id or not url:
         await message.answer(
             f"Оплата получена, но данные задачи неполные.\n<i>{SUPPORT_LINE}</i>"
         )
@@ -1370,7 +1410,7 @@ async def on_successful_payment(message: Message) -> None:
         )
         await STORAGE.save_job(job)
 
-    await execute_enhance_and_send(message, job, "4k", mode)
+    await execute_enhance_and_send(message, job, effect, mode)
 
 
 async def cleanup_loop() -> None:
