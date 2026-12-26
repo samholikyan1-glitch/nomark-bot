@@ -933,7 +933,7 @@ async def run_ffmpeg_safe(
         if audio_copy
         else [
             "-af",
-            "aresample=async=1:first_pts=0",
+            "aformat=sample_fmts=fltp:channel_layouts=stereo,aresample=async=1:first_pts=0",
             "-ar",
             "48000",
             "-ac",
@@ -1008,7 +1008,7 @@ async def run_ffmpeg_safe(
         "-threads",
         "1",
         "-af",
-        "aresample=async=1:first_pts=0",
+        "aformat=sample_fmts=fltp:channel_layouts=stereo",
         "-ar",
         "48000",
         "-ac",
@@ -1146,7 +1146,7 @@ async def render_audio_mp3(
         str(job.source_path),
         "-vn",
         "-af",
-        "aresample=async=1:first_pts=0",
+        "aformat=sample_fmts=fltp:channel_layouts=stereo,aresample=async=1:first_pts=0",
         "-ar",
         "48000",
         "-ac",
@@ -1158,6 +1158,30 @@ async def render_audio_mp3(
         str(dst),
     ]
     code, err = await run_ffmpeg_with_progress(cmd, progress, attempt=1)
+    if code != 0:
+        cmd_fallback = [
+            "ffmpeg",
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-progress",
+            "pipe:1",
+            "-nostats",
+            "-i",
+            str(job.source_path),
+            "-vn",
+            "-ac",
+            "2",
+            "-ar",
+            "48000",
+            "-c:a",
+            "libmp3lame",
+            "-b:a",
+            "192k",
+            str(dst),
+        ]
+        code, err = await run_ffmpeg_with_progress(cmd_fallback, progress, attempt=2)
     if code != 0:
         raise RuntimeError(f"Ошибка ffmpeg (mp3): {err[-400:]}")
     return dst
@@ -1199,7 +1223,6 @@ async def render_enhance(
             crf = "22"
             threads = 1
         else:
-            # Облегчённый 120 FPS без тяжёлого minterpolate, чтобы не ронять контейнер на Railway
             vf = (
                 "scale=-2:1080:force_original_aspect_ratio=decrease:flags=lanczos,"
                 "fps=120,"
