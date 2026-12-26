@@ -13,7 +13,9 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlparse
 
+import aiohttp
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.aiohttp import AiohttpSession
@@ -43,6 +45,11 @@ URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 YT_PROGRESS_RE = re.compile(
     r"\[download\]\s+(\d+(?:\.\d+)?)%.*?ETA\s+(\d+:\d+(?::\d+)?)"
 )
+OG_IMAGE_RE = re.compile(
+    r'<meta[^>]+(?:property|name)=["\'](?:og:image|twitter:image)["\'][^>]+content=["\']([^"\']+)["\']',
+    re.IGNORECASE,
+)
+PINIMG_RE = re.compile(r"https://i\.pinimg\.com/[^\s\"'<>\\]+", re.IGNORECASE)
 
 UPSCALE_4K_STARS = int(os.getenv("UPSCALE_4K_STARS", "15"))
 ENHANCE_120_STARS = int(os.getenv("ENHANCE_120_STARS", "35"))
@@ -72,8 +79,15 @@ TIMER_FRAMES = ("⏱", "⏲")
 JOB_LOCKS: dict[str, asyncio.Lock] = {}
 ENHANCE_SEMAPHORE = asyncio.Semaphore(1)
 
+CANCELLED_TASKS: set[tuple[int, str]] = set()
+ACTIVE_PROCS: dict[tuple[int, str], set[asyncio.subprocess.Process]] = {}
+
 SEEN_UPDATES: dict[str, float] = {}
 SEEN_TTL_SEC = 120.0
+
+
+class TaskCancelledError(Exception):
+    pass
 
 
 def effect_price_stars(effect: str) -> int:
@@ -82,6 +96,50 @@ def effect_price_stars(effect: str) -> int:
     if effect == "120":
         return ENHANCE_120_STARS
     return 0
+
+
+def is_pinterest_url(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    return "pinterest." in host or host == "pin.it" or host.endswith(".pin.it")
+
+
+def register_proc(task_key: tuple[int, str] | None, proc: asyncio.subprocess.Process) -> None:
+    if not task_key:
+        return
+    ACTIVE_PROCS.setdefault(task_key, set()).add(proc)
+
+
+def unregister_proc(task_key: tuple[int, str] | None, proc: asyncio.subprocess.Process) -> None:
+    if not task_key:
+        return
+    procs = ACTIVE_PROCS.get(task_key)
+    if procs:
+        procs.discard(proc)
+        if not procs:
+            ACTIVE_PROCS.pop(task_key, None)
+
+
+def check_not_cancelled(task_key: tuple[int, str] | None) -> None:
+    if task_key and task_key in CANCELLED_TASKS:
+        raise TaskCancelledError()
+
+
+async def terminate_task_procs(task_key: tuple[int, str]) -> None:
+    procs = list(ACTIVE_PROCS.get(task_key, ()))
+    for proc in procs:
+        if proc.returncode is None:
+            try:
+                proc.terminate()
+            except ProcessLookupError:
+                pass
+    if procs:
+        await asyncio.sleep(0.4)
+        for proc in procs:
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
 
 
 class DeduplicateUpdatesMiddleware(BaseMiddleware):
@@ -108,6 +166,7 @@ class DeduplicateUpdatesMiddleware(BaseMiddleware):
 class ActiveProgress:
     label: str
     started_at: float
+    task_key: tuple[int, str] | None = None
     stage: str = "скачивание"
     stage_started_at: float = 0.0
     duration_sec: float = 0.0
@@ -329,6 +388,19 @@ def create_bot() -> Bot:
     return Bot(token=token, default=defaults)
 
 
+def stop_task_kb(task_id: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="⏹ Остановить",
+                    callback_data=f"stop:{task_id}",
+                )
+            ]
+        ]
+    )
+
+
 def format_menu_kb(job_id: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
@@ -342,6 +414,20 @@ def format_menu_kb(job_id: str) -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton(text="🎵 Аудио MP3 файлом", callback_data=f"dl:mp3:{job_id}"),
+            ],
+        ]
+    )
+
+
+def pinterest_menu_kb(job_id: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="🖼 Скачать фото", callback_data=f"pin_img:{job_id}"),
+            ],
+            [
+                InlineKeyboardButton(text="▶ Видео 720p", callback_data=f"dl:vid720:{job_id}"),
+                InlineKeyboardButton(text="📄 Файл 1080p", callback_data=f"dl:doc1080:{job_id}"),
             ],
         ]
     )
@@ -503,14 +589,17 @@ async def animate_status_message(
     last_text = ""
     while not progress.done:
         await asyncio.sleep(interval)
-        if progress.done:
+        if progress.done or (progress.task_key and progress.task_key in CANCELLED_TASKS):
             break
         text = format_status_message(progress)
         if text == last_text:
             continue
         last_text = text
         try:
-            await status.edit_text(text)
+            await status.edit_text(
+                text,
+                reply_markup=stop_task_kb(progress.task_key[1]) if progress.task_key else None,
+            )
         except Exception:
             pass
 
@@ -528,13 +617,21 @@ def parse_eta_to_sec(eta_str: str) -> int | None:
     return None
 
 
-async def run_cmd(*args: str) -> tuple[int, str, str]:
+async def run_cmd(
+    *args: str, task_key: tuple[int, str] | None = None
+) -> tuple[int, str, str]:
+    check_not_cancelled(task_key)
     proc = await asyncio.create_subprocess_exec(
         *args,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
-    out, err = await proc.communicate()
+    register_proc(task_key, proc)
+    try:
+        out, err = await proc.communicate()
+    finally:
+        unregister_proc(task_key, proc)
+    check_not_cancelled(task_key)
     return proc.returncode, out.decode(errors="ignore"), err.decode(errors="ignore")
 
 
@@ -578,9 +675,75 @@ async def probe_video_info(path: Path) -> tuple[str, int]:
     return "", 0
 
 
+async def fetch_pinterest_image(url: str, dst_dir: Path) -> Path | None:
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        ),
+        "Accept-Language": "en-US,en;q=0.9,ru;q=0.8",
+    }
+    timeout = aiohttp.ClientTimeout(total=25)
+    async with aiohttp.ClientSession(headers=headers, timeout=timeout) as session:
+        async with session.get(url, allow_redirects=True) as resp:
+            if resp.status != 200:
+                return None
+            content_type = (resp.headers.get("Content-Type") or "").lower()
+            if content_type.startswith("image/"):
+                raw = await resp.read()
+                ext = ".jpg" if "jpeg" in content_type else ".png" if "png" in content_type else ".webp"
+                out_path = dst_dir / f"pin_photo{ext}"
+                out_path.write_bytes(raw)
+                return out_path
+            page_html = await resp.text(errors="ignore")
+
+        candidates: list[str] = []
+        m = OG_IMAGE_RE.search(page_html)
+        if m:
+            candidates.append(html.unescape(m.group(1)))
+
+        for raw_url in PINIMG_RE.findall(page_html):
+            clean = html.unescape(raw_url).split("\\")[0]
+            candidates.append(clean)
+
+        prioritized: list[str] = []
+        for cand in candidates:
+            orig = re.sub(r"/(?:236x|474x|564x|736x)/", "/originals/", cand)
+            if orig != cand:
+                prioritized.append(orig)
+            prioritized.append(cand)
+
+        seen: set[str] = set()
+        for img_url in prioritized:
+            if img_url in seen:
+                continue
+            seen.add(img_url)
+            try:
+                async with session.get(img_url, allow_redirects=True) as img_resp:
+                    if img_resp.status != 200:
+                        continue
+                    ctype = (img_resp.headers.get("Content-Type") or "").lower()
+                    if not ctype.startswith("image/"):
+                        continue
+                    raw = await img_resp.read()
+                    if len(raw) < 2048:
+                        continue
+                    ext = ".png" if "png" in ctype else ".webp" if "webp" in ctype else ".jpg"
+                    out_path = dst_dir / f"pin_photo{ext}"
+                    out_path.write_bytes(raw)
+                    return out_path
+            except Exception:
+                continue
+
+    return None
+
+
 async def ensure_job_ready(job: JobRecord, progress: ActiveProgress | None = None) -> JobRecord:
+    task_key = progress.task_key if progress else None
+    check_not_cancelled(task_key)
     job.work_dir.mkdir(parents=True, exist_ok=True)
     async with get_job_lock(job.job_id):
+        check_not_cancelled(task_key)
         if job.source_path and job.source_path.exists():
             return job
 
@@ -617,6 +780,7 @@ async def ensure_job_ready(job: JobRecord, progress: ActiveProgress | None = Non
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
+        register_proc(task_key, proc)
 
         err_chunks: list[str] = []
 
@@ -629,19 +793,25 @@ async def ensure_job_ready(job: JobRecord, progress: ActiveProgress | None = Non
                 err_chunks.append(line.decode(errors="ignore"))
 
         stderr_task = asyncio.create_task(read_stderr())
-        assert proc.stdout is not None
-        while True:
-            line = await proc.stdout.readline()
-            if not line:
-                break
-            text = line.decode(errors="ignore").strip()
-            m = YT_PROGRESS_RE.search(text)
-            if m and progress:
-                progress.percent = min(99.0, float(m.group(1)))
-                progress.eta_sec = parse_eta_to_sec(m.group(2))
+        try:
+            assert proc.stdout is not None
+            while True:
+                check_not_cancelled(task_key)
+                line = await proc.stdout.readline()
+                if not line:
+                    break
+                text = line.decode(errors="ignore").strip()
+                m = YT_PROGRESS_RE.search(text)
+                if m and progress:
+                    progress.percent = min(99.0, float(m.group(1)))
+                    progress.eta_sec = parse_eta_to_sec(m.group(2))
 
-        await stderr_task
-        code = await proc.wait()
+            await stderr_task
+            code = await proc.wait()
+        finally:
+            unregister_proc(task_key, proc)
+
+        check_not_cancelled(task_key)
         if code != 0:
             raise RuntimeError(f"Ошибка yt-dlp: {''.join(err_chunks)[-400:]}")
 
@@ -658,6 +828,9 @@ async def run_ffmpeg_with_progress(
     progress: ActiveProgress | None = None,
     attempt: int = 1,
 ) -> tuple[int, str]:
+    task_key = progress.task_key if progress else None
+    check_not_cancelled(task_key)
+
     if progress:
         progress.stage = "обработка"
         progress.stage_started_at = time.monotonic()
@@ -673,6 +846,7 @@ async def run_ffmpeg_with_progress(
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
+    register_proc(task_key, proc)
     err_chunks: list[str] = []
 
     async def read_stderr() -> None:
@@ -684,50 +858,56 @@ async def run_ffmpeg_with_progress(
             err_chunks.append(line.decode(errors="ignore"))
 
     stderr_task = asyncio.create_task(read_stderr())
-    assert proc.stdout is not None
-    last_sec = 0.0
-    last_ts = time.monotonic()
+    try:
+        assert proc.stdout is not None
+        last_sec = 0.0
+        last_ts = time.monotonic()
 
-    while True:
-        line = await proc.stdout.readline()
-        if not line:
-            break
-        text = line.decode(errors="ignore").strip()
-        if text.startswith("out_time_ms=") and progress:
-            val = text.split("=", 1)[1]
-            if val.isdigit():
-                sec = int(val) / 1_000_000.0
-                now = time.monotonic()
-                dt = max(0.05, now - last_ts)
-                dsec = max(0.0, sec - last_sec)
-                inst_speed = dsec / dt
-                if inst_speed > 0.01:
-                    if progress.smoothed_speed is None:
-                        progress.smoothed_speed = inst_speed
-                    else:
-                        progress.smoothed_speed = (
-                            0.75 * progress.smoothed_speed + 0.25 * inst_speed
-                        )
-                last_sec = sec
-                last_ts = now
-                progress.processed_sec = sec
+        while True:
+            check_not_cancelled(task_key)
+            line = await proc.stdout.readline()
+            if not line:
+                break
+            text = line.decode(errors="ignore").strip()
+            if text.startswith("out_time_ms=") and progress:
+                val = text.split("=", 1)[1]
+                if val.isdigit():
+                    sec = int(val) / 1_000_000.0
+                    now = time.monotonic()
+                    dt = max(0.05, now - last_ts)
+                    dsec = max(0.0, sec - last_sec)
+                    inst_speed = dsec / dt
+                    if inst_speed > 0.01:
+                        if progress.smoothed_speed is None:
+                            progress.smoothed_speed = inst_speed
+                        else:
+                            progress.smoothed_speed = (
+                                0.75 * progress.smoothed_speed + 0.25 * inst_speed
+                            )
+                    last_sec = sec
+                    last_ts = now
+                    progress.processed_sec = sec
 
-                if progress.duration_sec > 0 and sec > 0:
-                    pct = min(99.0, (sec / progress.duration_sec) * 100.0)
-                    if progress.percent is None or pct >= progress.percent:
-                        progress.percent = pct
-                    if (
-                        progress.smoothed_speed
-                        and (now - progress.stage_started_at) >= 2.0
-                    ):
-                        rem_video = max(0.0, progress.duration_sec - sec)
-                        progress.eta_sec = int(rem_video / progress.smoothed_speed)
-        elif text == "progress=end" and progress:
-            progress.percent = 100.0
-            progress.eta_sec = 0
+                    if progress.duration_sec > 0 and sec > 0:
+                        pct = min(99.0, (sec / progress.duration_sec) * 100.0)
+                        if progress.percent is None or pct >= progress.percent:
+                            progress.percent = pct
+                        if (
+                            progress.smoothed_speed
+                            and (now - progress.stage_started_at) >= 2.0
+                        ):
+                            rem_video = max(0.0, progress.duration_sec - sec)
+                            progress.eta_sec = int(rem_video / progress.smoothed_speed)
+            elif text == "progress=end" and progress:
+                progress.percent = 100.0
+                progress.eta_sec = 0
 
-    await stderr_task
-    rc = await proc.wait()
+        await stderr_task
+        rc = await proc.wait()
+    finally:
+        unregister_proc(task_key, proc)
+
+    check_not_cancelled(task_key)
     return rc, "".join(err_chunks)
 
 
@@ -742,6 +922,9 @@ async def run_ffmpeg_safe(
     audio_copy: bool = False,
     progress: ActiveProgress | None = None,
 ) -> None:
+    task_key = progress.task_key if progress else None
+    check_not_cancelled(task_key)
+
     if progress and progress.duration_sec <= 0:
         progress.duration_sec = await probe_duration(src)
 
@@ -908,6 +1091,7 @@ async def render_video_resolution(
             "-movflags",
             "+faststart",
             str(dst),
+            task_key=progress.task_key if progress else None,
         )
         if code == 0 and dst.exists():
             if progress:
@@ -930,6 +1114,8 @@ async def render_video_resolution(
             threads=2,
             progress=progress,
         )
+    except TaskCancelledError:
+        raise
     except Exception as exc:
         raise RuntimeError(f"Ошибка ffmpeg ({height}p): {exc}") from exc
     return dst
@@ -982,6 +1168,8 @@ async def render_enhance(
     effect: Literal["4k", "90", "120"],
     progress: ActiveProgress | None = None,
 ) -> Path:
+    task_key = progress.task_key if progress else None
+    check_not_cancelled(task_key)
     job = await ensure_job_ready(job, progress)
     assert job.source_path is not None
     dst = job.work_dir / f"enh_{effect}.mp4"
@@ -989,11 +1177,11 @@ async def render_enhance(
         return dst
 
     async with ENHANCE_SEMAPHORE:
+        check_not_cancelled(task_key)
         if dst.exists():
             return dst
 
         if effect == "4k":
-            # Эко-режим: наполовину нагрузки (bilinear/fast, 1 поток)
             vf = (
                 "scale=2160:-2:force_original_aspect_ratio=decrease:flags=bilinear,"
                 "crop=trunc(iw/2)*2:trunc(ih/2)*2"
@@ -1002,7 +1190,6 @@ async def render_enhance(
             crf = "21"
             threads = 1
         elif effect == "90":
-            # Эко-режим: облегчённый 90 FPS без тяжёлого mci
             vf = (
                 "scale=-2:1080:force_original_aspect_ratio=decrease:flags=bilinear,"
                 "fps=90,"
@@ -1012,14 +1199,15 @@ async def render_enhance(
             crf = "22"
             threads = 1
         else:
-            # Полная мощность PRO для 120 FPS
+            # Облегчённый 120 FPS без тяжёлого minterpolate, чтобы не ронять контейнер на Railway
             vf = (
-                "minterpolate=fps=120:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1,"
+                "scale=-2:1080:force_original_aspect_ratio=decrease:flags=lanczos,"
+                "fps=120,"
                 "crop=trunc(iw/2)*2:trunc(ih/2)*2"
             )
-            preset = "medium"
-            crf = "16"
-            threads = max(2, min(4, os.cpu_count() or 2))
+            preset = "fast"
+            crf = "18"
+            threads = 2
 
         try:
             await run_ffmpeg_safe(
@@ -1032,6 +1220,8 @@ async def render_enhance(
                 audio_copy=True,
                 progress=progress,
             )
+        except TaskCancelledError:
+            raise
         except Exception as exc:
             raise RuntimeError(f"Ошибка ffmpeg ({effect}): {exc}") from exc
     return dst
@@ -1040,11 +1230,12 @@ async def render_enhance(
 async def send_media_safe(
     message: Message,
     file_path: Path,
-    mode: Literal["video", "document", "audio"],
+    mode: Literal["video", "document", "audio", "photo"],
     caption: str | None = None,
     reply_markup: InlineKeyboardMarkup | None = None,
     progress: ActiveProgress | None = None,
 ) -> None:
+    check_not_cancelled(progress.task_key if progress else None)
     size = file_path.stat().st_size
     max_bytes = get_max_file_bytes()
     if size > max_bytes:
@@ -1070,6 +1261,8 @@ async def send_media_safe(
         )
     elif mode == "audio":
         await message.answer_audio(media, caption=caption, reply_markup=reply_markup)
+    elif mode == "photo":
+        await message.answer_photo(media, caption=caption, reply_markup=reply_markup)
     else:
         await message.answer_video(
             media,
@@ -1087,14 +1280,17 @@ async def execute_enhance_and_send(
 ) -> None:
     chat_id = message.chat.id
     task_id = uuid.uuid4().hex[:8]
+    task_key = (chat_id, task_id)
+    CANCELLED_TASKS.discard(task_key)
     title = ENHANCE_TITLES[effect]
-    prog = ActiveProgress(label=title, started_at=time.monotonic())
-    ACTIVE_TASKS[(chat_id, task_id)] = prog
+    prog = ActiveProgress(label=title, started_at=time.monotonic(), task_key=task_key)
+    ACTIVE_TASKS[task_key] = prog
 
-    status = await message.answer(format_status_message(prog))
+    status = await message.answer(format_status_message(prog), reply_markup=stop_task_kb(task_id))
     anim_task = asyncio.create_task(animate_status_message(status, prog))
     try:
         output_path = await render_enhance(job, effect, progress=prog)
+        check_not_cancelled(task_key)
         size_mb = output_path.stat().st_size / (1024 * 1024)
         label = "файл" if mode == "document" else "галерея"
         caption_support = f"\nПо всем вопросам пишите мне: {ADMIN_CONTACT}" if ADMIN_CONTACT else ""
@@ -1109,31 +1305,66 @@ async def execute_enhance_and_send(
             reply_markup=upsells_kb(job.job_id),
             progress=prog,
         )
+    except TaskCancelledError:
+        try:
+            await status.edit_text(f"⏹ Обработка остановлена.\n<i>{SUPPORT_LINE}</i>")
+        except Exception:
+            pass
+        return
     except Exception as exc:
         logger.exception("Enhance failed")
-        await status.edit_text(
-            f"Ошибка при обработке {html.escape(title)}: {html.escape(str(exc))}\n"
-            f"<i>{SUPPORT_LINE}</i>"
-        )
+        try:
+            await status.edit_text(
+                f"Ошибка при обработке {html.escape(title)}: {html.escape(str(exc))}\n"
+                f"<i>{SUPPORT_LINE}</i>"
+            )
+        except Exception:
+            pass
         return
     finally:
         prog.done = True
         anim_task.cancel()
         await asyncio.gather(anim_task, return_exceptions=True)
-        ACTIVE_TASKS.pop((chat_id, task_id), None)
+        ACTIVE_TASKS.pop(task_key, None)
+        CANCELLED_TASKS.discard(task_key)
 
-    await status.delete()
+    try:
+        await status.delete()
+    except Exception:
+        pass
+
+
+@router.callback_query(F.data.startswith("stop:"))
+async def on_stop_task(callback: CallbackQuery) -> None:
+    _, task_id = callback.data.split(":", 1)
+    chat_id = callback.message.chat.id
+    task_key = (chat_id, task_id)
+
+    CANCELLED_TASKS.add(task_key)
+    prog = ACTIVE_TASKS.get(task_key)
+    if prog:
+        prog.done = True
+
+    await terminate_task_procs(task_key)
+    await callback.answer("Останавливаю...")
+
+    try:
+        await callback.message.edit_text(
+            f"⏹ Процесс остановлен.\n<i>{SUPPORT_LINE}</i>"
+        )
+    except Exception:
+        pass
 
 
 @router.message(CommandStart())
 async def cmd_start(message: Message) -> None:
     await message.answer(
-        "Скинь ссылку на TikTok, Instagram или YouTube / Shorts.\n"
+        "Скинь ссылку на TikTok, Instagram, Pinterest или YouTube / Shorts.\n"
         f"После скачивания доступны: Апскейл 4K эко ({UPSCALE_4K_STARS} ⭐), "
         "90 FPS эко (бесплатно) и "
-        f"120 FPS PRO на полную мощность ({ENHANCE_120_STARS} ⭐).\n"
+        f"120 FPS PRO ({ENHANCE_120_STARS} ⭐).\n"
         "<i>Совет: «Видео» — предпросмотр в плеере, «Файл» — оригинал без сжатия, "
-        "«Аудио MP3» — только звук.</i>\n"
+        "«Аудио MP3» — только звук, для Pinterest можно скачать фото.</i>\n"
         f"<i>{SUPPORT_LINE}</i>"
     )
 
@@ -1175,7 +1406,7 @@ async def handle_text_or_link(message: Message) -> None:
             await message.answer("\n\n".join(format_progress_reply(t) for t in active))
             return
         await message.answer(
-            "Пришли корректную ссылку на TikTok, Instagram или YouTube.\n"
+            "Пришли корректную ссылку на TikTok, Instagram, Pinterest или YouTube.\n"
             f"<i>{SUPPORT_LINE}</i>"
         )
         return
@@ -1194,13 +1425,75 @@ async def handle_text_or_link(message: Message) -> None:
     )
     await STORAGE.save_job(job)
 
+    kb = pinterest_menu_kb(job_id) if is_pinterest_url(url) else format_menu_kb(job_id)
     await message.answer(
         "Выбери формат скачивания:\n"
-        "<i>Совет: «Видео» — в плеере; «Файл» — без сжатия (быстрый копипаст, если подходит); "
-        "«MP3» — только дорожка.</i>\n"
+        "<i>Совет: для Pinterest можно сразу нажать «Скачать фото» или выбрать видео.</i>\n"
         f"<i>{SUPPORT_LINE}</i>",
-        reply_markup=format_menu_kb(job_id),
+        reply_markup=kb,
     )
+
+
+@router.callback_query(F.data.startswith("pin_img:"))
+async def on_pinterest_image(callback: CallbackQuery) -> None:
+    _, job_id = callback.data.split(":", 1)
+    job = await STORAGE.get_job(job_id)
+    if not job:
+        await callback.answer("Задача устарела, отправь ссылку заново.", show_alert=True)
+        return
+
+    chat_id = callback.message.chat.id
+    task_id = uuid.uuid4().hex[:8]
+    task_key = (chat_id, task_id)
+    CANCELLED_TASKS.discard(task_key)
+    prog = ActiveProgress(label="Фото Pinterest", started_at=time.monotonic(), task_key=task_key)
+    ACTIVE_TASKS[task_key] = prog
+
+    await callback.answer()
+    status = await callback.message.answer(format_status_message(prog), reply_markup=stop_task_kb(task_id))
+    anim_task = asyncio.create_task(animate_status_message(status, prog))
+
+    try:
+        job.work_dir.mkdir(parents=True, exist_ok=True)
+        photo_path = await fetch_pinterest_image(job.url, job.work_dir)
+        check_not_cancelled(task_key)
+        if not photo_path or not photo_path.exists():
+            raise RuntimeError("Не удалось найти фото на странице Pinterest.")
+        mb = photo_path.stat().st_size / (1024 * 1024)
+        caption_support = f"\nПо всем вопросам пишите мне: {ADMIN_CONTACT}" if ADMIN_CONTACT else ""
+        await send_media_safe(
+            callback.message,
+            photo_path,
+            "photo",
+            caption=f"Фото Pinterest ({mb:.2f} МБ){caption_support}",
+            progress=prog,
+        )
+    except TaskCancelledError:
+        try:
+            await status.edit_text(f"⏹ Скачивание остановлено.\n<i>{SUPPORT_LINE}</i>")
+        except Exception:
+            pass
+        return
+    except Exception as exc:
+        logger.exception("Pinterest photo failed")
+        try:
+            await status.edit_text(
+                f"Ошибка при скачивании фото: {html.escape(str(exc))}\n<i>{SUPPORT_LINE}</i>"
+            )
+        except Exception:
+            pass
+        return
+    finally:
+        prog.done = True
+        anim_task.cancel()
+        await asyncio.gather(anim_task, return_exceptions=True)
+        ACTIVE_TASKS.pop(task_key, None)
+        CANCELLED_TASKS.discard(task_key)
+
+    try:
+        await status.delete()
+    except Exception:
+        pass
 
 
 @router.callback_query(F.data.startswith("dl:"))
@@ -1213,6 +1506,8 @@ async def on_download_format(callback: CallbackQuery) -> None:
 
     chat_id = callback.message.chat.id
     task_id = uuid.uuid4().hex[:8]
+    task_key = (chat_id, task_id)
+    CANCELLED_TASKS.discard(task_key)
     labels = {
         "vid720": "Видео 720p",
         "vid1080": "Видео 1080p",
@@ -1221,11 +1516,11 @@ async def on_download_format(callback: CallbackQuery) -> None:
         "mp3": "Аудио MP3",
     }
     title = labels.get(fmt, fmt)
-    prog = ActiveProgress(label=title, started_at=time.monotonic())
-    ACTIVE_TASKS[(chat_id, task_id)] = prog
+    prog = ActiveProgress(label=title, started_at=time.monotonic(), task_key=task_key)
+    ACTIVE_TASKS[task_key] = prog
 
     await callback.answer()
-    status = await callback.message.answer(format_status_message(prog))
+    status = await callback.message.answer(format_status_message(prog), reply_markup=stop_task_kb(task_id))
     anim_task = asyncio.create_task(animate_status_message(status, prog))
 
     try:
@@ -1234,6 +1529,7 @@ async def on_download_format(callback: CallbackQuery) -> None:
             as_file = fmt.startswith("doc")
             mode: Literal["document", "video"] = "document" if as_file else "video"
             path = await render_video_resolution(job, height, as_file=as_file, progress=prog)
+            check_not_cancelled(task_key)
             mb = path.stat().st_size / (1024 * 1024)
             await send_media_safe(
                 callback.message,
@@ -1245,6 +1541,7 @@ async def on_download_format(callback: CallbackQuery) -> None:
             )
         elif fmt == "mp3":
             path = await render_audio_mp3(job, progress=prog)
+            check_not_cancelled(task_key)
             mb = path.stat().st_size / (1024 * 1024)
             caption_support = f"\nПо всем вопросам пишите мне: {ADMIN_CONTACT}" if ADMIN_CONTACT else ""
             await send_media_safe(
@@ -1254,19 +1551,32 @@ async def on_download_format(callback: CallbackQuery) -> None:
                 caption=f"Аудио MP3 ({mb:.1f} МБ){caption_support}",
                 progress=prog,
             )
+    except TaskCancelledError:
+        try:
+            await status.edit_text(f"⏹ Обработка остановлена.\n<i>{SUPPORT_LINE}</i>")
+        except Exception:
+            pass
+        return
     except Exception as exc:
         logger.exception("Download failed")
-        await status.edit_text(
-            f"Ошибка при обработке: {html.escape(str(exc))}\n<i>{SUPPORT_LINE}</i>"
-        )
+        try:
+            await status.edit_text(
+                f"Ошибка при обработке: {html.escape(str(exc))}\n<i>{SUPPORT_LINE}</i>"
+            )
+        except Exception:
+            pass
         return
     finally:
         prog.done = True
         anim_task.cancel()
         await asyncio.gather(anim_task, return_exceptions=True)
-        ACTIVE_TASKS.pop((chat_id, task_id), None)
+        ACTIVE_TASKS.pop(task_key, None)
+        CANCELLED_TASKS.discard(task_key)
 
-    await status.delete()
+    try:
+        await status.delete()
+    except Exception:
+        pass
 
 
 @router.callback_query(F.data.startswith("enh_menu:"))
