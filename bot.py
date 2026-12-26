@@ -1133,7 +1133,8 @@ async def render_audio_mp3(
     if progress and progress.duration_sec <= 0:
         progress.duration_sec = await probe_duration(job.source_path)
 
-    cmd_pan = [
+    # Попытка 1: подменяем channel_layout на входе до SWR/фильтров
+    cmd_override = [
         "ffmpeg",
         "-y",
         "-hide_banner",
@@ -1142,27 +1143,30 @@ async def render_audio_mp3(
         "-progress",
         "pipe:1",
         "-nostats",
+        "-channel_layout",
+        "stereo",
         "-i",
         str(job.source_path),
         "-vn",
         "-map_metadata",
         "-1",
-        "-af",
-        "pan=stereo|FL<c0|FR<c1,aresample=async=1:first_pts=0",
         "-ar",
         "48000",
+        "-ac",
+        "2",
         "-c:a",
         "libmp3lame",
         "-b:a",
         "320k",
         str(dst),
     ]
-    code, err = await run_ffmpeg_with_progress(cmd_pan, progress, attempt=1)
+    code, err = await run_ffmpeg_with_progress(cmd_override, progress, attempt=1)
     if code == 0 and dst.exists():
         return dst
 
-    pcm_path = job.work_dir / "audio_tmp.wav"
-    cmd_pcm = [
+    # Попытка 2: выгружаем сырой PCM без заголовков, чтобы обойти SWR, затем жмём в MP3
+    raw_path = job.work_dir / "audio_raw.pcm"
+    cmd_raw = [
         "ffmpeg",
         "-y",
         "-hide_banner",
@@ -1171,18 +1175,31 @@ async def render_audio_mp3(
         "-i",
         str(job.source_path),
         "-vn",
-        "-ac",
-        "2",
-        "-ar",
-        "48000",
-        "-c:a",
-        "pcm_s16le",
-        str(pcm_path),
+        "-f",
+        "f32le",
+        "-acodec",
+        "pcm_f32le",
+        str(raw_path),
     ]
-    code_pcm, _, err_pcm = await run_cmd(
-        *cmd_pcm, task_key=progress.task_key if progress else None
+    code_raw, _, err_raw = await run_cmd(
+        *cmd_raw, task_key=progress.task_key if progress else None
     )
-    if code_pcm == 0 and pcm_path.exists():
+    if code_raw == 0 and raw_path.exists() and raw_path.stat().st_size > 0:
+        code_sr, out_sr, _ = await run_cmd(
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "a:0",
+            "-show_entries",
+            "stream=sample_rate",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+            str(job.source_path),
+            task_key=progress.task_key if progress else None,
+        )
+        sr = out_sr.strip() if (code_sr == 0 and out_sr.strip().isdigit()) else "48000"
+
         cmd_mp3 = [
             "ffmpeg",
             "-y",
@@ -1192,21 +1209,27 @@ async def render_audio_mp3(
             "-progress",
             "pipe:1",
             "-nostats",
+            "-f",
+            "f32le",
+            "-ar",
+            sr,
+            "-ac",
+            "2",
             "-i",
-            str(pcm_path),
-            "-vn",
+            str(raw_path),
             "-c:a",
             "libmp3lame",
             "-b:a",
-            "192k",
+            "320k",
             str(dst),
         ]
         code, err = await run_ffmpeg_with_progress(cmd_mp3, progress, attempt=2)
-        pcm_path.unlink(missing_ok=True)
+        raw_path.unlink(missing_ok=True)
         if code == 0 and dst.exists():
             return dst
 
-    raise RuntimeError(f"Ошибка ffmpeg (mp3): {(err or err_pcm)[-400:]}")
+    raw_path.unlink(missing_ok=True)
+    raise RuntimeError(f"Ошибка ffmpeg (mp3): {(err or err_raw)[-400:]}")
 
 
 async def render_enhance(
