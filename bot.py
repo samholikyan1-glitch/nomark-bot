@@ -1179,7 +1179,7 @@ async def render_audio_mp3(
         "pcm_s16le",
         str(pcm_path),
     ]
-    code_pcm, err_pcm = await run_cmd(
+    code_pcm, _, err_pcm = await run_cmd(
         *cmd_pcm, task_key=progress.task_key if progress else None
     )
     if code_pcm == 0 and pcm_path.exists():
