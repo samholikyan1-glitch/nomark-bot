@@ -1133,7 +1133,7 @@ async def render_audio_mp3(
     if progress and progress.duration_sec <= 0:
         progress.duration_sec = await probe_duration(job.source_path)
 
-    cmd = [
+    cmd_pan = [
         "ffmpeg",
         "-y",
         "-hide_banner",
@@ -1145,21 +1145,45 @@ async def render_audio_mp3(
         "-i",
         str(job.source_path),
         "-vn",
+        "-map_metadata",
+        "-1",
         "-af",
-        "aformat=sample_fmts=fltp:channel_layouts=stereo,aresample=async=1:first_pts=0",
+        "pan=stereo|FL<c0|FR<c1,aresample=async=1:first_pts=0",
         "-ar",
         "48000",
-        "-ac",
-        "2",
         "-c:a",
         "libmp3lame",
         "-b:a",
         "320k",
         str(dst),
     ]
-    code, err = await run_ffmpeg_with_progress(cmd, progress, attempt=1)
-    if code != 0:
-        cmd_fallback = [
+    code, err = await run_ffmpeg_with_progress(cmd_pan, progress, attempt=1)
+    if code == 0 and dst.exists():
+        return dst
+
+    pcm_path = job.work_dir / "audio_tmp.wav"
+    cmd_pcm = [
+        "ffmpeg",
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        str(job.source_path),
+        "-vn",
+        "-ac",
+        "2",
+        "-ar",
+        "48000",
+        "-c:a",
+        "pcm_s16le",
+        str(pcm_path),
+    ]
+    code_pcm, err_pcm = await run_cmd(
+        *cmd_pcm, task_key=progress.task_key if progress else None
+    )
+    if code_pcm == 0 and pcm_path.exists():
+        cmd_mp3 = [
             "ffmpeg",
             "-y",
             "-hide_banner",
@@ -1169,22 +1193,20 @@ async def render_audio_mp3(
             "pipe:1",
             "-nostats",
             "-i",
-            str(job.source_path),
+            str(pcm_path),
             "-vn",
-            "-ac",
-            "2",
-            "-ar",
-            "48000",
             "-c:a",
             "libmp3lame",
             "-b:a",
             "192k",
             str(dst),
         ]
-        code, err = await run_ffmpeg_with_progress(cmd_fallback, progress, attempt=2)
-    if code != 0:
-        raise RuntimeError(f"Ошибка ffmpeg (mp3): {err[-400:]}")
-    return dst
+        code, err = await run_ffmpeg_with_progress(cmd_mp3, progress, attempt=2)
+        pcm_path.unlink(missing_ok=True)
+        if code == 0 and dst.exists():
+            return dst
+
+    raise RuntimeError(f"Ошибка ffmpeg (mp3): {(err or err_pcm)[-400:]}")
 
 
 async def render_enhance(
