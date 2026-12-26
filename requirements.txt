@@ -1,2 +1,3 @@
-aiogram>=3.0
-yt-dlp
+aiogram>=3.13.0
+aiohttp>=3.9.0
+yt-dlp>=2026.12.12
