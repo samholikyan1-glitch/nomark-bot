@@ -31,6 +31,7 @@ from aiogram.types import (
     Message,
     PreCheckoutQuery,
     TelegramObject,
+    User,
 )
 
 logging.basicConfig(
@@ -60,6 +61,16 @@ DB_PATH = Path(os.getenv("DB_PATH", "/tmp/nomark_bot.db"))
 DEFAULT_ADMIN_ID = 6040416043
 _admin_raw = os.getenv("ADMIN_ID", "").strip()
 ADMIN_ID: int = int(_admin_raw) if _admin_raw.isdigit() else DEFAULT_ADMIN_ID
+
+_log_ch_raw = os.getenv("LOG_CHANNEL_ID", "").strip()
+LOG_CHANNEL_ID: int | None = (
+    int(_log_ch_raw) if _log_ch_raw.lstrip("-").isdigit() else None
+)
+LIVE_NOTIFY_ADMIN = os.getenv("LIVE_NOTIFY_ADMIN", "0").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+)
 
 ADMIN_CONTACT = os.getenv("ADMIN_CONTACT", "").strip()
 SUPPORT_LINE = (
@@ -140,6 +151,18 @@ async def terminate_task_procs(task_key: tuple[int, str]) -> None:
                     proc.kill()
                 except ProcessLookupError:
                     pass
+
+
+def format_user_tag(user: User | None) -> str:
+    if not user:
+        return "unknown"
+    parts = [f"ID <code>{user.id}</code>"]
+    if user.username:
+        parts.append(f"@{html.escape(user.username)}")
+    full_name = " ".join(p for p in (user.first_name, user.last_name) if p).strip()
+    if full_name:
+        parts.append(html.escape(full_name))
+    return " · ".join(parts)
 
 
 class DeduplicateUpdatesMiddleware(BaseMiddleware):
@@ -228,6 +251,113 @@ class Storage:
                 )
                 """
             )
+            self.conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS users (
+                    user_id INTEGER PRIMARY KEY,
+                    username TEXT,
+                    first_name TEXT,
+                    last_name TEXT,
+                    started_at REAL,
+                    last_seen_at REAL NOT NULL,
+                    messages_count INTEGER NOT NULL DEFAULT 0
+                )
+                """
+            )
+            self.conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS activity_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL,
+                    username TEXT,
+                    kind TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    created_at REAL NOT NULL
+                )
+                """
+            )
+
+    async def touch_user(self, user: User | None, *, is_start: bool = False) -> bool:
+        if not user:
+            return False
+        now = time.time()
+        async with self.lock:
+            row = self.conn.execute(
+                "SELECT started_at FROM users WHERE user_id = ?", (user.id,)
+            ).fetchone()
+            is_new = row is None
+            started_at = row["started_at"] if row and row["started_at"] else (now if is_start else None)
+            with self.conn:
+                self.conn.execute(
+                    """
+                    INSERT INTO users (user_id, username, first_name, last_name, started_at, last_seen_at, messages_count)
+                    VALUES (?, ?, ?, ?, ?, ?, 1)
+                    ON CONFLICT(user_id) DO UPDATE SET
+                        username = excluded.username,
+                        first_name = excluded.first_name,
+                        last_name = excluded.last_name,
+                        started_at = COALESCE(users.started_at, excluded.started_at),
+                        last_seen_at = excluded.last_seen_at,
+                        messages_count = users.messages_count + 1
+                    """,
+                    (
+                        user.id,
+                        user.username,
+                        user.first_name,
+                        user.last_name,
+                        started_at,
+                        now,
+                    ),
+                )
+            return is_new
+
+    async def log_activity(
+        self, user: User | None, kind: str, content: str
+    ) -> None:
+        if not user:
+            return
+        async with self.lock:
+            with self.conn:
+                self.conn.execute(
+                    """
+                    INSERT INTO activity_log (user_id, username, kind, content, created_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (user.id, user.username, kind, content[:1500], time.time()),
+                )
+
+    async def get_stats(self) -> tuple[int, int, int]:
+        async with self.lock:
+            total_users = self.conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+            started_users = self.conn.execute(
+                "SELECT COUNT(*) FROM users WHERE started_at IS NOT NULL"
+            ).fetchone()[0]
+            total_logs = self.conn.execute("SELECT COUNT(*) FROM activity_log").fetchone()[0]
+        return total_users, started_users, total_logs
+
+    async def get_recent_users(self, limit: int = 25) -> list[sqlite3.Row]:
+        async with self.lock:
+            return self.conn.execute(
+                """
+                SELECT user_id, username, first_name, last_name, started_at, last_seen_at, messages_count
+                FROM users
+                ORDER BY last_seen_at DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+
+    async def get_recent_logs(self, limit: int = 30) -> list[sqlite3.Row]:
+        async with self.lock:
+            return self.conn.execute(
+                """
+                SELECT id, user_id, username, kind, content, created_at
+                FROM activity_log
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
 
     async def save_job(self, job: JobRecord) -> None:
         async with self.lock:
@@ -321,6 +451,26 @@ class Storage:
 
 
 STORAGE = Storage(DB_PATH)
+
+
+async def notify_admin_activity(
+    bot: Bot, user: User | None, event_text: str
+) -> None:
+    targets: list[int] = []
+    if LOG_CHANNEL_ID is not None:
+        targets.append(LOG_CHANNEL_ID)
+    elif LIVE_NOTIFY_ADMIN and user and user.id != ADMIN_ID:
+        targets.append(ADMIN_ID)
+
+    if not targets:
+        return
+
+    msg = f"📡 <b>Активность</b> · {format_user_tag(user)}\n{event_text}"
+    for chat_id in targets:
+        try:
+            await bot.send_message(chat_id, msg, disable_web_page_preview=True)
+        except Exception:
+            pass
 
 
 def prepare_cookies_file() -> str | None:
@@ -1133,7 +1283,6 @@ async def render_audio_mp3(
     if progress and progress.duration_sec <= 0:
         progress.duration_sec = await probe_duration(job.source_path)
 
-    # Попытка 1: отключаем авто-определение кривого channel_layout на входе
     cmd1 = [
         "ffmpeg",
         "-y",
@@ -1164,7 +1313,6 @@ async def render_audio_mp3(
     if code == 0 and dst.exists():
         return dst
 
-    # Попытка 2: скачиваем чистую аудиодорожку напрямую через yt-dlp
     cookies_file = os.getenv("YTDLP_COOKIES_FILE", "").strip()
     audio_tpl = str(job.work_dir / "audio_direct.%(ext)s")
     yt_cmd = [
@@ -1392,7 +1540,13 @@ async def on_stop_task(callback: CallbackQuery) -> None:
 
 
 @router.message(CommandStart())
-async def cmd_start(message: Message) -> None:
+async def cmd_start(message: Message, bot: Bot) -> None:
+    user = message.from_user
+    is_new = await STORAGE.touch_user(user, is_start=True)
+    await STORAGE.log_activity(user, "start", "/start")
+    tag = "новый пользователь" if is_new else "повторный /start"
+    await notify_admin_activity(bot, user, f"Нажал /start ({tag})")
+
     await message.answer(
         "Скинь ссылку на TikTok, Instagram, Pinterest или YouTube / Shorts.\n"
         f"После скачивания доступны: Апскейл 4K эко ({UPSCALE_4K_STARS} ⭐), "
@@ -1402,6 +1556,64 @@ async def cmd_start(message: Message) -> None:
         "«Аудио MP3» — только звук, для Pinterest можно скачать фото.</i>\n"
         f"<i>{SUPPORT_LINE}</i>"
     )
+
+
+@router.message(Command("stats"))
+async def cmd_stats(message: Message) -> None:
+    if not is_admin_user(message.from_user.id if message.from_user else None):
+        return
+    total_users, started_users, total_logs = await STORAGE.get_stats()
+    await message.answer(
+        f"📊 <b>Статистика бота</b>\n"
+        f"• Всего пользователей: <b>{total_users}</b>\n"
+        f"• Нажали /start: <b>{started_users}</b>\n"
+        f"• Записей в логе: <b>{total_logs}</b>\n"
+        f"• Команды: /users [N], /logs [N], /refund"
+    )
+
+
+@router.message(Command("users"))
+async def cmd_users(message: Message) -> None:
+    if not is_admin_user(message.from_user.id if message.from_user else None):
+        return
+    parts = (message.text or "").split()
+    limit = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 20
+    limit = max(1, min(limit, 50))
+    rows = await STORAGE.get_recent_users(limit=limit)
+    if not rows:
+        await message.answer("Пользователей пока нет.")
+        return
+
+    lines = [f"👥 <b>Последние пользователи ({len(rows)})</b>:"]
+    for r in rows:
+        uname = f"@{html.escape(r['username'])}" if r["username"] else "без username"
+        name = html.escape(" ".join(p for p in (r["first_name"], r["last_name"]) if p) or "—")
+        st = "✅" if r["started_at"] else "—"
+        lines.append(
+            f"• <code>{r['user_id']}</code> · {uname} · {name} · start:{st} · msgs:{r['messages_count']}"
+        )
+    await message.answer("\n".join(lines))
+
+
+@router.message(Command("logs"))
+async def cmd_logs(message: Message) -> None:
+    if not is_admin_user(message.from_user.id if message.from_user else None):
+        return
+    parts = (message.text or "").split()
+    limit = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 25
+    limit = max(1, min(limit, 50))
+    rows = await STORAGE.get_recent_logs(limit=limit)
+    if not rows:
+        await message.answer("Логов пока нет.")
+        return
+
+    lines = [f"📝 <b>Последние действия ({len(rows)})</b>:"]
+    for r in rows:
+        uname = f"@{html.escape(r['username'])}" if r["username"] else f"id:{r['user_id']}"
+        content = html.escape(r["content"].replace("\n", " "))[:140]
+        lines.append(f"• [{html.escape(r['kind'])}] <b>{uname}</b>: {content}")
+    text = "\n".join(lines)
+    await message.answer(text[:4000])
 
 
 @router.message(Command("refund"))
@@ -1429,9 +1641,24 @@ async def cmd_refund(message: Message, bot: Bot) -> None:
 
 
 @router.message(F.text)
-async def handle_text_or_link(message: Message) -> None:
+async def handle_text_or_link(message: Message, bot: Bot) -> None:
+    user = message.from_user
     text = message.text or ""
+    await STORAGE.touch_user(user, is_start=False)
+
     match = URL_RE.search(text)
+    if match:
+        url = match.group(0)
+        await STORAGE.log_activity(user, "link", url)
+        await notify_admin_activity(
+            bot, user, f"Кинул ссылку: <code>{html.escape(url)}</code>"
+        )
+    else:
+        await STORAGE.log_activity(user, "text", text)
+        await notify_admin_activity(
+            bot, user, f"Написал: {html.escape(text[:500])}"
+        )
+
     if not match:
         chat_id = message.chat.id
         active = [
@@ -1446,7 +1673,7 @@ async def handle_text_or_link(message: Message) -> None:
         )
         return
 
-    user_id = message.from_user.id if message.from_user else 0
+    user_id = user.id if user else 0
     url = match.group(0)
     job_id = uuid.uuid4().hex[:10]
     work_dir = Path(tempfile.mkdtemp(prefix=f"nomark_{job_id}_"))
@@ -1469,13 +1696,30 @@ async def handle_text_or_link(message: Message) -> None:
     )
 
 
+@router.message()
+async def handle_non_text(message: Message, bot: Bot) -> None:
+    user = message.from_user
+    await STORAGE.touch_user(user, is_start=False)
+    ctype = message.content_type
+    detail = f"media:{ctype}"
+    if message.caption:
+        detail += f" ({message.caption[:120]})"
+    await STORAGE.log_activity(user, "media", detail)
+    await notify_admin_activity(bot, user, f"Прислал медиа: <code>{html.escape(detail)}</code>")
+
+
 @router.callback_query(F.data.startswith("pin_img:"))
-async def on_pinterest_image(callback: CallbackQuery) -> None:
+async def on_pinterest_image(callback: CallbackQuery, bot: Bot) -> None:
     _, job_id = callback.data.split(":", 1)
     job = await STORAGE.get_job(job_id)
     if not job:
         await callback.answer("Задача устарела, отправь ссылку заново.", show_alert=True)
         return
+
+    user = callback.from_user
+    await STORAGE.touch_user(user, is_start=False)
+    await STORAGE.log_activity(user, "action", f"pin_img:{job.url}")
+    await notify_admin_activity(bot, user, f"Скачивает фото Pinterest: {html.escape(job.url)}")
 
     chat_id = callback.message.chat.id
     task_id = uuid.uuid4().hex[:8]
@@ -1532,12 +1776,19 @@ async def on_pinterest_image(callback: CallbackQuery) -> None:
 
 
 @router.callback_query(F.data.startswith("dl:"))
-async def on_download_format(callback: CallbackQuery) -> None:
+async def on_download_format(callback: CallbackQuery, bot: Bot) -> None:
     _, fmt, job_id = callback.data.split(":", 2)
     job = await STORAGE.get_job(job_id)
     if not job:
         await callback.answer("Задача устарела, отправь ссылку заново.", show_alert=True)
         return
+
+    user = callback.from_user
+    await STORAGE.touch_user(user, is_start=False)
+    await STORAGE.log_activity(user, "action", f"dl:{fmt}:{job.url}")
+    await notify_admin_activity(
+        bot, user, f"Выбрал <b>{html.escape(fmt)}</b> для {html.escape(job.url)}"
+    )
 
     chat_id = callback.message.chat.id
     task_id = uuid.uuid4().hex[:8]
@@ -1647,8 +1898,15 @@ async def on_enhance_send(callback: CallbackQuery, bot: Bot) -> None:
         return
 
     mode: Literal["document", "video"] = "document" if mode_short == "doc" else "video"
-    user_id = callback.from_user.id if callback.from_user else 0
+    user = callback.from_user
+    user_id = user.id if user else 0
     stars = effect_price_stars(effect)
+
+    await STORAGE.touch_user(user, is_start=False)
+    await STORAGE.log_activity(user, "enhance", f"{effect}:{mode}:{job.url}")
+    await notify_admin_activity(
+        bot, user, f"Запустил {html.escape(effect)} ({mode}) для {html.escape(job.url)}"
+    )
 
     if stars > 0 and not is_admin_user(user_id):
         await callback.answer()
@@ -1706,7 +1964,7 @@ async def on_pre_checkout(pre_checkout_query: PreCheckoutQuery) -> None:
 
 
 @router.message(F.successful_payment)
-async def on_successful_payment(message: Message) -> None:
+async def on_successful_payment(message: Message, bot: Bot) -> None:
     payment = message.successful_payment
     if not payment or payment.currency != "XTR":
         return
@@ -1723,7 +1981,8 @@ async def on_successful_payment(message: Message) -> None:
     mode = data.get("mode")
     job_id = data.get("job_id")
     url = data.get("url")
-    user_id = message.from_user.id if message.from_user else 0
+    user = message.from_user
+    user_id = user.id if user else 0
 
     if effect not in PAID_EFFECTS or mode not in ("document", "video") or not job_id or not url:
         await message.answer(
@@ -1741,6 +2000,11 @@ async def on_successful_payment(message: Message) -> None:
     )
     if not is_new:
         return
+
+    await STORAGE.log_activity(user, "payment", f"{payment.total_amount} XTR · {effect}")
+    await notify_admin_activity(
+        bot, user, f"Оплатил <b>{payment.total_amount} ⭐</b> за {html.escape(effect)}"
+    )
 
     job = await STORAGE.get_job(job_id)
     if not job:
