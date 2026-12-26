@@ -55,9 +55,8 @@ PINIMG_RE = re.compile(r"https://i\.pinimg\.com/[^\s\"'<>\\]+", re.IGNORECASE)
 UPSCALE_4K_STARS = int(os.getenv("UPSCALE_4K_STARS", "15"))
 ENHANCE_120_STARS = int(os.getenv("ENHANCE_120_STARS", "35"))
 AUDIO_PRO_STARS = int(os.getenv("AUDIO_PRO_STARS", "10"))
-WATERMARK_PRO_STARS = int(os.getenv("WATERMARK_PRO_STARS", "20"))
 
-PAID_EFFECTS = ("4k", "120", "mp3_pro", "wm_pro")
+PAID_EFFECTS = ("4k", "120", "mp3_pro")
 JOB_TTL_SECONDS = int(os.getenv("JOB_TTL_HOURS", "6")) * 3600
 DB_PATH = Path(os.getenv("DB_PATH", "/tmp/nomark_bot.db"))
 
@@ -87,7 +86,6 @@ ENHANCE_TITLES: dict[str, str] = {
     "90": "90 FPS эко",
     "120": "120 FPS PRO",
     "mp3_pro": "Аудио 320k + громкость",
-    "wm_pro": "Свой тег / рамка",
 }
 
 CLOCK_FRAMES = ("🪩", "🌀")
@@ -97,9 +95,6 @@ ENHANCE_SEMAPHORE = asyncio.Semaphore(1)
 
 CANCELLED_TASKS: set[tuple[int, str]] = set()
 ACTIVE_PROCS: dict[tuple[int, str], set[asyncio.subprocess.Process]] = {}
-
-PENDING_WATERMARK: dict[int, tuple[str, float]] = {}
-PENDING_TTL_SEC = 600.0
 
 SEEN_UPDATES: dict[str, float] = {}
 SEEN_TTL_SEC = 120.0
@@ -116,8 +111,6 @@ def effect_price_stars(effect: str) -> int:
         return ENHANCE_120_STARS
     if effect == "mp3_pro":
         return AUDIO_PRO_STARS
-    if effect == "wm_pro":
-        return WATERMARK_PRO_STARS
     return 0
 
 
@@ -175,16 +168,6 @@ def format_user_tag(user: User | None) -> str:
     if full_name:
         parts.append(html.escape(full_name))
     return " · ".join(parts)
-
-
-def escape_drawtext(text: str) -> str:
-    cleaned = " ".join(text.strip().split())[:42]
-    return (
-        cleaned.replace("\\", "\\\\")
-        .replace(":", "\\:")
-        .replace("'", "\\'")
-        .replace("%", "\\%")
-    )
 
 
 class DeduplicateUpdatesMiddleware(BaseMiddleware):
@@ -618,12 +601,6 @@ def upsells_kb(job_id: str) -> InlineKeyboardMarkup:
                 InlineKeyboardButton(
                     text="🖼️ Рамка",
                     callback_data=f"wm_free:{job_id}",
-                ),
-            ],
-            [
-                InlineKeyboardButton(
-                    text=f"✍️ Свой тег · {WATERMARK_PRO_STARS}⭐",
-                    callback_data=f"enh_menu:wm_pro:{job_id}",
                 ),
             ],
         ]
@@ -1385,38 +1362,22 @@ async def render_audio_mp3(
 
 async def render_watermark_video(
     job: JobRecord,
-    custom_text: str | None = None,
     progress: ActiveProgress | None = None,
 ) -> Path:
     job = await ensure_job_ready(job, progress)
     assert job.source_path is not None
-    slug = uuid.uuid4().hex[:6] if custom_text else "frame"
-    dst = job.work_dir / f"wm_{slug}.mp4"
+    dst = job.work_dir / "wm_frame.mp4"
 
     async with ENHANCE_SEMAPHORE:
         check_not_cancelled(progress.task_key if progress else None)
-        pad_vf = (
+        vf = (
             "scale=trunc(iw/2)*2:trunc(ih/2)*2,"
-            "pad=iw+24:ih+24:12:12:color=black@0.75"
+            "pad=iw+24:ih+24:12:12:color=black@0.75,"
+            "drawtext=text='NoMark':"
+            "x=w-tw-28:y=h-th-28:"
+            "fontsize=22:fontcolor=white@0.65:"
+            "box=1:boxcolor=black@0.35:boxborderw=8"
         )
-        if custom_text:
-            safe_txt = escape_drawtext(custom_text)
-            vf = (
-                f"{pad_vf},"
-                f"drawtext=text='{safe_txt}':"
-                "x=w-tw-28:y=h-th-28:"
-                "fontsize=26:fontcolor=white@0.92:"
-                "box=1:boxcolor=black@0.55:boxborderw=10"
-            )
-        else:
-            vf = (
-                f"{pad_vf},"
-                "drawtext=text='NoMark':"
-                "x=w-tw-28:y=h-th-28:"
-                "fontsize=22:fontcolor=white@0.65:"
-                "box=1:boxcolor=black@0.35:boxborderw=8"
-            )
-
         await run_ffmpeg_safe(
             job.source_path,
             dst,
@@ -1535,9 +1496,8 @@ async def send_media_safe(
 async def execute_enhance_and_send(
     message: Message,
     job: JobRecord,
-    effect: Literal["4k", "90", "120", "mp3_pro", "wm_pro"],
+    effect: Literal["4k", "90", "120", "mp3_pro"],
     mode: Literal["document", "video"],
-    custom_text: str | None = None,
 ) -> None:
     chat_id = message.chat.id
     task_id = uuid.uuid4().hex[:8]
@@ -1560,20 +1520,6 @@ async def execute_enhance_and_send(
                 output_path,
                 "audio",
                 caption=f"🎛️ Звук выровнен в 320k ({size_mb:.1f} МБ) — звучит плотно.{caption_support}",
-                progress=prog,
-            )
-        elif effect == "wm_pro":
-            output_path = await render_watermark_video(
-                job, custom_text=custom_text or "PRO", progress=prog
-            )
-            check_not_cancelled(task_key)
-            size_mb = output_path.stat().st_size / (1024 * 1024)
-            await send_media_safe(
-                message,
-                output_path,
-                "video" if mode == "video" else "document",
-                caption=f"✍️ Готово с твоим тегом ({size_mb:.1f} МБ).{caption_support}",
-                reply_markup=upsells_kb(job.job_id),
                 progress=prog,
             )
         else:
@@ -1741,48 +1687,6 @@ async def handle_text_or_link(message: Message, bot: Bot) -> None:
     text = (message.text or "").strip()
     await STORAGE.touch_user(user, is_start=False)
 
-    pending = PENDING_WATERMARK.get(user_id)
-    if pending and not text.startswith("/"):
-        job_id, ts = pending
-        if time.monotonic() - ts <= PENDING_TTL_SEC:
-            PENDING_WATERMARK.pop(user_id, None)
-            job = await STORAGE.get_job(job_id)
-            if job:
-                await STORAGE.log_activity(user, "wm_text", text)
-                await notify_admin_activity(
-                    bot, user, f"Задал свой тег: <code>{html.escape(text[:120])}</code>"
-                )
-                if WATERMARK_PRO_STARS > 0 and not is_admin_user(user_id):
-                    payload = json.dumps(
-                        {
-                            "effect": "wm_pro",
-                            "mode": "video",
-                            "job_id": job_id,
-                            "url": job.url,
-                            "custom_text": text[:42],
-                        }
-                    )
-                    await bot.send_invoice(
-                        chat_id=message.chat.id,
-                        title="Свой тег / рамка PRO",
-                        description=f"Нанесём «{text[:42]}» на ролик.",
-                        payload=payload,
-                        provider_token="",
-                        currency="XTR",
-                        prices=[
-                            LabeledPrice(
-                                label="Свой тег PRO", amount=WATERMARK_PRO_STARS
-                            )
-                        ],
-                    )
-                    return
-                await execute_enhance_and_send(
-                    message, job, "wm_pro", "video", custom_text=text
-                )
-                return
-        else:
-            PENDING_WATERMARK.pop(user_id, None)
-
     match = URL_RE.search(text)
     if match:
         url = match.group(0)
@@ -1934,7 +1838,7 @@ async def on_watermark_free(callback: CallbackQuery, bot: Bot) -> None:
     anim_task = asyncio.create_task(animate_status_message(status, prog))
 
     try:
-        path = await render_watermark_video(job, custom_text=None, progress=prog)
+        path = await render_watermark_video(job, progress=prog)
         check_not_cancelled(task_key)
         mb = path.stat().st_size / (1024 * 1024)
         await send_media_safe(
@@ -2068,18 +1972,7 @@ async def on_enhance_menu(callback: CallbackQuery) -> None:
         await callback.answer("Ссылка протухла, кинь заново.", show_alert=True)
         return
 
-    user_id = callback.from_user.id if callback.from_user else 0
     await callback.answer()
-
-    if effect == "wm_pro":
-        PENDING_WATERMARK[user_id] = (job_id, time.monotonic())
-        await callback.message.answer(
-            f"✍️ Кидай следующим сообщением текст или @ник (до 42 символов) — "
-            f"накинем на ролик. Цена: <b>{WATERMARK_PRO_STARS}⭐</b>.\n"
-            f"<i>{SUPPORT_LINE}</i>"
-        )
-        return
-
     title = ENHANCE_TITLES.get(effect, effect)
     stars = effect_price_stars(effect)
     price_note = f" · {stars}⭐" if stars > 0 else " · фри"
@@ -2097,7 +1990,7 @@ async def on_enhance_send(callback: CallbackQuery, bot: Bot) -> None:
         await callback.answer("Ссылка протухла, кинь заново.", show_alert=True)
         return
 
-    if effect not in ("4k", "90", "120", "mp3_pro", "wm_pro"):
+    if effect not in ("4k", "90", "120", "mp3_pro"):
         await callback.answer("Не тот режим.", show_alert=True)
         return
 
@@ -2174,7 +2067,6 @@ async def on_successful_payment(message: Message, bot: Bot) -> None:
     mode = data.get("mode")
     job_id = data.get("job_id")
     url = data.get("url")
-    custom_text = data.get("custom_text")
     user = message.from_user
     user_id = user.id if user else 0
 
@@ -2211,9 +2103,7 @@ async def on_successful_payment(message: Message, bot: Bot) -> None:
         )
         await STORAGE.save_job(job)
 
-    await execute_enhance_and_send(
-        message, job, effect, mode, custom_text=custom_text
-    )
+    await execute_enhance_and_send(message, job, effect, mode)
 
 
 async def cleanup_loop() -> None:
